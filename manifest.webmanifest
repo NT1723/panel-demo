@@ -1,0 +1,3 @@
+{"name":"パネル枚数カウント","short_name":"パネル枚数","start_url":"./","scope":"./","display":"standalone",
+ "background_color":"#111111","theme_color":"#111111",
+ "icons":[{"src":"icon-180.png","sizes":"180x180","type":"image/png"},{"src":"icon-512.png","sizes":"512x512","type":"image/png"}]}

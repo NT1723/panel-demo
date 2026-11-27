@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#111111">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>パネル枚数カウント</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px 24px;background:#111;color:#eee;text-align:center}
+label.btn{display:block;background:#2a7de1;color:#fff;font-size:22px;padding:22px;border-radius:14px;margin:12px 0}
+label.btn.off{background:#444;color:#999}
+input[type=file]{display:none}
+#count{font-size:72px;font-weight:700;margin:8px 0 0}
+#conf{font-size:20px;margin:4px 0 12px}
+.ok{color:#5fd38a}.ng{color:#ffb347}
+canvas{max-width:100%;border-radius:8px}
+#msg{font-size:18px;margin:16px 0;color:#bbb;white-space:pre-wrap}
+#info{font-size:12px;color:#777;margin-top:20px}
+progress{width:100%;height:10px}
+</style></head><body>
+<h2>パネル枚数カウント</h2>
+<label class="btn off" id="btn">写真を撮る / 選ぶ<input id="f" type="file" accept="image/*" disabled></label>
+<progress id="bar" max="1" value="0"></progress>
+<div id="msg">準備中…</div>
+<div id="count"></div><div id="conf"></div>
+<canvas id="out" hidden></canvas>
+<div id="info"></div>
+<script type="module" src="app.js"></script>
+</body></html>
