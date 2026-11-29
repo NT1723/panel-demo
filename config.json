@@ -1,1 +1,1 @@
-{"threshold": 0.5359, "parts": ["model.onnx.0", "model.onnx.1"]}
+{"threshold": 0.6663, "models": [{"fp16": ["models/m0_fp16.onnx.0"], "fp32": ["models/m0_fp32.onnx.0", "models/m0_fp32.onnx.1"]}, {"fp16": ["models/m1_fp16.onnx.0"], "fp32": ["models/m1_fp32.onnx.0", "models/m1_fp32.onnx.1"]}], "version": "1129-2143"}

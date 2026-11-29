@@ -1,8 +1,8 @@
 // オフライン用。同じ出どころの GET は、キャッシュにあればそれを返し、無ければ取ってきてキャッシュに入れる。
-const APP = 'app-1795765917', BIG = 'big-88b36f310de3';
+const APP = 'app-1795956199', BIG = 'big-d6df437a157f';
 const SMALL = ['./', 'index.html', 'app.js', 'pipeline.js', 'config.json', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png',
   'ort/ort.webgpu.min.mjs', 'ort/ort-wasm-simd-threaded.asyncify.mjs'];
-const isBig = (url) => /(\.wasm|model\.onnx\.\d+)$/.test(new URL(url).pathname);
+const isBig = (url) => /(\.wasm|\.onnx\.\d+)$/.test(new URL(url).pathname);
 // スレッドを使う wasm に要るヘッダ(cross-origin isolation)を、ヘッダを付けられない配信元でも付ける
 const iso = (res) => {
   if (!res || res.status === 0) return res;
