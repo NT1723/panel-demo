@@ -41,13 +41,14 @@ async function makeSessions() {
   const want = q.get('ep') === 'wasm' ? [['wasm', 'fp32']]
     : q.get('ep') === 'webgpu32' ? [['webgpu', 'fp32'], ['wasm', 'fp32']]
     : navigator.gpu ? [['webgpu', 'fp16'], ['webgpu', 'fp32'], ['wasm', 'fp32']] : [['wasm', 'fp32']];
-  const nModels = Math.min(+(q.get('models') || 99), cfgJson.models.length);
+  const set = q.get('set') === 'alt' && cfgJson.alt ? cfgJson.alt : cfgJson.models;  // ?set=alt で、比べるための別の組
+  const nModels = Math.min(+(q.get('models') || 99), set.length);
   for (const [ep, prec] of want) {
     const made = [];
     try {
       for (let i = 0; i < nModels; i++) {
         mark(`モデル ${i + 1} の準備(${ep} ${prec})`);
-        const data = await loadModel(cfgJson.models[i][prec], `モデル ${i + 1}/${nModels} を読み込み中(${prec})`);
+        const data = await loadModel(set[i][prec], `モデル ${i + 1}/${nModels} を読み込み中(${prec})`);
         msg.textContent = `モデル ${i + 1}/${nModels} を準備中(${ep} ${prec})…`;
         const s = await ort.InferenceSession.create(data, { executionProviders: [ep], graphOptimizationLevel: 'all' });
         made.push(s);
@@ -58,7 +59,7 @@ async function makeSessions() {
       for (const s of made) await runSession(s, new Float32Array(3 * T * T));
       const t1 = performance.now();
       for (const s of made) await runSession(s, new Float32Array(3 * T * T));
-      log(`実行: ${ep} ${prec} / モデル ${made.length} / 1 タイル ${((performance.now() - t1) / made.length).toFixed(0)} ms(初回 ${((t1 - t0) / made.length).toFixed(0)} ms)`);
+      log(`実行: ${ep} ${prec} / ${set === cfgJson.alt ? '別の組' : '標準の組'} / モデル ${made.length} / 1 タイル ${((performance.now() - t1) / made.length).toFixed(0)} ms(初回 ${((t1 - t0) / made.length).toFixed(0)} ms)`);
       sessions = made; mode = `${ep} ${prec}`;
       return;
     } catch (err) {
