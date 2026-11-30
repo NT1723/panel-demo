@@ -1,6 +1,6 @@
 // オフライン用。同じ出どころの GET は、キャッシュにあればそれを返し、無ければ取ってきてキャッシュに入れる。
-const APP = 'app-1796002139', BIG = 'big-1ea0ff9abc16';
-const SMALL = ['./', 'index.html', 'app.js', 'pipeline.js', 'config.json', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png',
+const APP = 'app-1796038860', BIG = 'big-d842200977c2';
+const SMALL = ['./', 'index.html', 'app.js', 'pipeline.js', 'store.js', 'zip.js', 'feedback.js', 'config.json', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png',
   'ort/ort.webgpu.min.mjs', 'ort/ort-wasm-simd-threaded.asyncify.mjs'];
 const isBig = (url) => /(\.wasm|\.onnx\.\d+)$/.test(new URL(url).pathname);
 // スレッドを使う wasm に要るヘッダ(cross-origin isolation)を、ヘッダを付けられない配信元でも付ける
@@ -13,7 +13,7 @@ const iso = (res) => {
 };
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(APP).then((c) => c.addAll(SMALL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(APP).then((c) => c.addAll(SMALL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== APP && k !== BIG).map((k) => caches.delete(k))))

@@ -1,21 +1,56 @@
 import * as ort from './ort/ort.webgpu.min.mjs';
 import { predict, CFG } from './pipeline.js';
+import * as store from './store.js';
+import { feedbackZipParts, quantizeDensity, sizeOf } from './feedback.js';
 
 const $ = (id) => document.getElementById(id);
-const f = $('f'), btn = $('btn'), msg = $('msg'), cnt = $('count'), cf = $('conf'), out = $('out'), bar = $('bar'), info = $('info');
 const q = new URLSearchParams(location.search);
-const T = CFG.tile;
-let sessions = [], mode = '', threshold = 0.5, cfgJson = null;
+const ls = {
+  get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 無くてもよい */ } },
+  del: (k) => { try { localStorage.removeItem(k); } catch (e) { /* 無くてもよい */ } },
+};
+const MAX_CRASHES = 4;        // 同じ写真でこれだけ止められたら、数えきれなかった写真として残す
+const GPU_CRASHES = 2;        // GPU でこれだけ止められたら、その写真の続きは CPU で数える
+const ZIP_LIMIT = 80e6;       // 1 つの zip に入れる大きさの上限の目安(端末のメモリに収めるため)
+
+let P = { ...CFG };           // 推論の通し方(config.json の pipeline で上書きする)
+let cfgJson = null, threshold = 0.5, sessions = [], mode = '', busy = false, reloadWanted = false;
+let current = null;           // 結果の欄に出している記録
+let overlayBlob = null;       // その重ね描き(共有を、押した直後に呼べるように先に読んでおく)
+let zipFile = null;           // 作った zip と、入れた記録
+let zipAllAfter = null;       // 「すべて」を分けて書き出すときの、次の zip の始まり(この id より新しい記録から)
+const startedAt = Date.now();
+
+// ---------- 動作の記録 ----------
 const logLines = [];
-const log = (s) => { logLines.push(s); info.textContent = logLines.join('\n'); };
-const mark = (s) => { try { localStorage.setItem('stage', s); } catch (e) { /* 無くてもよい */ } };
+function log(s) {
+  logLines.push(`${new Date().toLocaleTimeString()} ${s}`);
+  if (logLines.length > 80) logLines.shift();
+  $('log').textContent = logLines.join('\n');
+}
 // 落ち方の手掛かり。読み直しのあとで画面に出す
-const note = (s) => { try { localStorage.setItem('notes', ((localStorage.getItem('notes') || '') + '\n' + new Date().toLocaleTimeString() + ' ' + s).slice(-1500)); } catch (e) { /* 無くてもよい */ } };
-addEventListener('pagehide', () => note('pagehide(ページが閉じられた/読み直された)'));
+const note = (s) => ls.set('notes', ((ls.get('notes') || '') + '\n' + new Date().toLocaleTimeString() + ' ' + s).slice(-1500));
+addEventListener('pagehide', () => note('pagehide'));
 addEventListener('error', (e) => note('error: ' + (e.message || e)));
 addEventListener('unhandledrejection', (e) => note('unhandledrejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)));
-document.addEventListener('visibilitychange', () => note('visibility: ' + document.visibilityState));
+const setMsg = (s) => { $('msg').textContent = s; };
+const setBusy = (b) => {
+  busy = b;
+  $('file').disabled = b; $('btn').classList.toggle('off', b); $('recount').disabled = b; $('del').disabled = b || !current || current.saved === false;
+};
 
+// ---------- タブ ----------
+function showTab(name) {
+  for (const t of ['count', 'history', 'info']) $('tab-' + t).hidden = t !== name;
+  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('on', b.dataset.tab === name);
+  if (name === 'history') renderHistory();
+  if (name === 'info') renderInfo();
+  scrollTo(0, 0);
+}
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => showTab(b.dataset.tab);
+
+// ---------- モデル ----------
 async function fetchWithProgress(url, label) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(url + ' ' + r.status);
@@ -25,7 +60,7 @@ async function fetchWithProgress(url, label) {
     const { done, value } = await reader.read();
     if (done) break;
     parts.push(value); got += value.length;
-    if (total) { bar.value = got / total; msg.textContent = `${label} ${Math.round(got / 1e6)} / ${Math.round(total / 1e6)} MB`; }
+    if (total) { $('bar').value = got / total; setMsg(`${label} ${Math.round(got / 1e6)} / ${Math.round(total / 1e6)} MB`); }
   }
   const buf = new Uint8Array(got);
   let o = 0;
@@ -37,59 +72,64 @@ const modelBytes = new Map();
 async function loadModel(parts, label) {
   const key = parts.join('|');
   if (modelBytes.has(key)) return modelBytes.get(key);
-  const data = await loadModelRaw(parts, label);
+  const bufs = [];
+  for (let i = 0; i < parts.length; i++) bufs.push(await fetchWithProgress(parts[i], `${label} (${i + 1}/${parts.length})`));
+  let data = bufs[0];
+  if (bufs.length > 1) {
+    data = new Uint8Array(bufs.reduce((n, b) => n + b.length, 0));
+    bufs.reduce((o, b) => (data.set(b, o), o + b.length), 0);
+  }
   modelBytes.set(key, data);
   return data;
 }
-async function loadModelRaw(parts, label) {
-  const bufs = [];
-  for (let i = 0; i < parts.length; i++) bufs.push(await fetchWithProgress(parts[i], `${label} (${i + 1}/${parts.length})`));
-  if (bufs.length === 1) return bufs[0];
-  const all = new Uint8Array(bufs.reduce((n, b) => n + b.length, 0));
-  bufs.reduce((o, b) => (all.set(b, o), o + b.length), 0);
-  return all;
+
+const wantCpu = () => q.get('ep') === 'wasm' || ls.get('ep') === 'wasm';
+
+async function releaseSessions() {
+  for (const s of sessions) { try { await s.release(); } catch (e) { note('release: ' + e); } }
+  sessions = [];
 }
 
-// 試す順: GPU(半精度)→ GPU(単精度)→ CPU(単精度)。?ep=wasm で CPU に固定、?models=1 で 1 モデルだけ
-async function makeSessions() {
-  const want = q.get('ep') === 'wasm' ? [['wasm', 'fp32']]
+// 試す順: GPU(半精度)→ GPU(単精度)→ CPU(単精度)。forceCpu か設定で CPU に固定
+async function makeSessions(forceCpu = false) {
+  const T = P.tile;
+  let want = forceCpu || wantCpu() ? [['wasm', 'fp32']]
     : q.get('ep') === 'webgpu32' ? [['webgpu', 'fp32'], ['wasm', 'fp32']]
     : navigator.gpu ? [['webgpu', 'fp16'], ['webgpu', 'fp32'], ['wasm', 'fp32']] : [['wasm', 'fp32']];
+  // 作り直しのときは、前に動いた実行から
+  if (mode && !forceCpu && !wantCpu()) { const [e0, p0] = mode.split(' '); want = e0 === 'wasm' ? [['wasm', 'fp32']] : [[e0, p0], ['wasm', 'fp32']]; }
   const set = q.get('set') === 'alt' && cfgJson.alt ? cfgJson.alt : cfgJson.models;  // ?set=alt で、比べるための別の組
   const nModels = Math.min(+(q.get('models') || 99), set.length);
-  if (mode) { const [e0, p0] = mode.split(' '); want.length = 0; want.push([e0, p0]); if (e0 !== 'wasm') want.push(['wasm', 'fp32']); }  // 作り直しのときは、前に動いた実行から
+  await releaseSessions();
   for (const [ep, prec] of want) {
     const made = [];
     try {
       for (let i = 0; i < nModels; i++) {
-        mark(`モデル ${i + 1} の準備(${ep} ${prec})`);
-        const data = await loadModel(set[i][prec], `モデル ${i + 1}/${nModels} を読み込み中(${prec})`);
-        msg.textContent = `モデル ${i + 1}/${nModels} を準備中(${ep} ${prec})…`;
-        // GPU のバッファの使い回し方。形を固定したモデルでは 'simple'(同じ大きさだけ使い回す)が GPU のメモリを抑える。
-        // ?cache=bucket(実行系の既定)/ disabled / lazyRelease で切り替え
+        const data = await loadModel(set[i][prec], `モデル ${i + 1}/${nModels} を読み込み中`);
+        setMsg(`モデル ${i + 1}/${nModels} を準備中…`);
+        // GPU のバッファは、同じ大きさだけ使い回す('simple')。形を固定したモデルでは、これが GPU のメモリを抑える
         const epOpt = ep === 'webgpu' ? { name: 'webgpu', storageBufferCacheMode: q.get('cache') || 'simple' } : ep;
-        const s = await ort.InferenceSession.create(data, { executionProviders: [epOpt], graphOptimizationLevel: 'all' });
-        made.push(s);
+        made.push(await ort.InferenceSession.create(data, { executionProviders: [epOpt], graphOptimizationLevel: 'all' }));
       }
       // 1 回通して、実際に動くことを確かめる(GPU は、作れても通すと落ちることがある)
-      mark(`試し通し(${ep} ${prec})`);
       const t0 = performance.now();
       for (const s of made) await runSession(s, new Float32Array(3 * T * T));
       const t1 = performance.now();
       for (const s of made) await runSession(s, new Float32Array(3 * T * T));
-      if (!mode) log(`実行: ${ep} ${prec}${ep === 'webgpu' ? ' cache=' + (q.get('cache') || 'simple') : ''} / ${set === cfgJson.alt ? '別の組' : '標準の組'} / モデル ${made.length} / 1 タイル ${((performance.now() - t1) / made.length).toFixed(0)} ms(初回 ${((t1 - t0) / made.length).toFixed(0)} ms)`);
+      const first = !mode || mode !== `${ep} ${prec}`;
       sessions = made; mode = `${ep} ${prec}`;
-      try { if (ep === 'webgpu' && ort.env.webgpu && ort.env.webgpu.device) ort.env.webgpu.device.lost.then((i) => { note('GPU device lost: ' + (i && i.message)); log('GPU device lost: ' + (i && i.message)); }); } catch (e) { /* 無くてもよい */ }
+      if (first) log(`実行 ${mode} / モデル ${made.length} / 1 タイル ${((performance.now() - t1) / made.length).toFixed(0)} ms(初回 ${((t1 - t0) / made.length).toFixed(0)} ms)`);
       return;
     } catch (err) {
       log(`${ep} ${prec} は使えません: ${err && err.message ? err.message : err}`);
       for (const s of made) { try { await s.release(); } catch (e) { /* 無視 */ } }
     }
   }
+  throw new Error('モデルを準備できませんでした');
 }
 
 async function runSession(s, x) {
-  const t = new ort.Tensor('float32', x, [1, 3, T, T]);
+  const t = new ort.Tensor('float32', x, [1, 3, P.tile, P.tile]);
   const o = (await s.run({ rgb: t })).out;
   const d = await o.getData();
   if (o.dispose) o.dispose();
@@ -97,50 +137,12 @@ async function runSession(s, x) {
   return d;
 }
 
-async function init() {
-  let prev = null;
-  try { prev = localStorage.getItem('stage'); } catch (e) { /* 無くてもよい */ }
-  if (prev && prev !== 'ok') log(`前回は「${prev}」の途中で終わりました`);
-  // 前回の結果を出し直す(推論のあとにページが読み直されても、結果が残るように)
-  try {
-    const last = JSON.parse(localStorage.getItem('last2') || 'null');
-    if (last) {
-      cnt.textContent = last.count; cf.innerHTML = last.conf + `<br><span style="font-size:13px;color:#888">前回の結果(${last.msg})</span>`;
-      const im = localStorage.getItem('lastImg');
-      if (im) { const el = new Image(); el.onload = () => { out.width = el.width; out.height = el.height; out.getContext('2d').drawImage(el, 0, 0); out.hidden = false; }; el.src = im; }
-    }
-    const notes = localStorage.getItem('notes');
-    if (notes) log('前回の経過の記録:' + notes);
-    localStorage.removeItem('notes');
-  } catch (e) { /* 無くてもよい */ }
-  if ('serviceWorker' in navigator) {
-    try { await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; }
-    catch (e) { log('オフライン用の保存に失敗: ' + e); }
-  }
-  // サービスワーカーが付けるヘッダでスレッドが使えるようになるので、効いていなければ 1 回だけ読み直す
-  if (!self.crossOriginIsolated && navigator.serviceWorker && navigator.serviceWorker.controller && !sessionStorage.getItem('reloaded')) {
-    sessionStorage.setItem('reloaded', '1');
-    location.reload();
-    return;
-  }
-  cfgJson = await (await fetch('config.json')).json();
-  threshold = cfgJson.threshold;
-  ort.env.wasm.wasmPaths = new URL('./ort/', location.href).href;
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
-  await makeSessions();
-  if (!sessions.length) { msg.textContent = 'モデルを準備できませんでした'; return; }
-  bar.value = 0;
-  mark('ok');
-  msg.textContent = '束の側面を、積み上がる方向が縦になるように撮ってください';
-  log(`スレッド ${ort.env.wasm.numThreads}` + (navigator.serviceWorker && navigator.serviceWorker.controller ? ' / オフライン可' : ' / (再読み込みでオフライン可)') + ` / 版 ${cfgJson.version}`);
-  f.disabled = false; btn.classList.remove('off');
-}
-
+// ---------- 写真 ----------
 // 写真を 1/2 ずつ縮めた段を作っておき、必要な縮尺に近い段から切り出す(細い継ぎ目の折り返しを抑える)
-async function makeSource(file) {
+async function makeSource(blob) {
   let bmp;
-  try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
-  catch (e) { bmp = await createImageBitmap(file); }
+  try { bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
+  catch (e) { bmp = await createImageBitmap(blob); }
   const W = bmp.width, H = bmp.height, levels = [bmp];
   for (let i = 1; i <= 3; i++) {
     const prev = levels[i - 1], c = document.createElement('canvas');
@@ -177,12 +179,13 @@ function turbo(v) {
   return [0, 1, 2].map((k) => TURBO[i][k] + (TURBO[i + 1][k] - TURBO[i][k]) * fr);
 }
 
-// 結果の重ね描き。長い辺が 1100 画素を超えるときは、間引いて小さく描く(メモリを抑える)
-function draw(r) {
-  const { h, w, image, density, mask } = r;
+// 重ね描きを JPEG にする。長い辺が 1100 画素を超えるときは、間引いて小さく描く(メモリを抑える)。
+// density は重みマップ(dscale を掛けると元の値)、image は同じ範囲の RGBA
+async function renderOverlay(image, density, dscale, mask, h, w, pitch) {
   const k = Math.max(1, Math.ceil(Math.max(h, w) / 1100)), oh = Math.floor(h / k), ow = Math.floor(w / k);
-  out.width = ow; out.height = oh;
-  const ctx = out.getContext('2d', { willReadFrequently: true }), id = ctx.createImageData(ow, oh), d = id.data;
+  const c = document.createElement('canvas');
+  c.width = ow; c.height = oh;
+  const ctx = c.getContext('2d', { willReadFrequently: true }), id = ctx.createImageData(ow, oh), d = id.data;
   const inMask = (y, x) => y >= 0 && y < h && x >= 0 && x < w && mask[y * w + x];
   for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
     const sy = y * k, sx = x * k, p = sy * w + sx, q4 = (y * ow + x) * 4;
@@ -190,60 +193,420 @@ function draw(r) {
     if (!mask[p]) continue;
     const e = 2 * k;
     if (!inMask(sy - e, sx) || !inMask(sy + e, sx) || !inMask(sy, sx - e) || !inMask(sy, sx + e)) { d[q4] = 255; d[q4 + 1] = 255; d[q4 + 2] = 255; continue; }
-    const c = turbo(Math.min(1, density[p] * r.pitch / 1.5));
-    for (let m = 0; m < 3; m++) d[q4 + m] = d[q4 + m] * 0.4 + c[m] * 0.6;
+    const col = turbo(Math.min(1, density[p] * dscale * pitch / 1.5));
+    for (let m = 0; m < 3; m++) d[q4 + m] = d[q4 + m] * 0.4 + col[m] * 0.6;
   }
   ctx.putImageData(id, 0, 0);
-  out.hidden = false;
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+  // 履歴に出す小さい絵
+  const tw = 108, th = Math.max(1, Math.round(oh * tw / ow)), tc = document.createElement('canvas');
+  tc.width = tw; tc.height = th;
+  tc.getContext('2d').drawImage(c, 0, 0, tw, th);
+  const thumb = tc.toDataURL('image/jpeg', 0.6);
+  c.width = c.height = tc.width = tc.height = 0;
+  return { blob, thumb };
 }
 
-f.onchange = async () => {
-  const file = f.files[0];
-  if (!file) return;
-  cnt.textContent = ''; cf.textContent = ''; out.hidden = true; bar.value = 0;
-  f.disabled = true; btn.classList.add('off');
+// ---------- 数える ----------
+function newRecord(file, bytes) {
+  return {
+    id: store.newId(), createdAt: new Date().toISOString(), status: 'running',
+    photo: { name: file.name || '', type: file.type || '', bytes, width: null, height: null },
+    app: null, pred: null, map: null, trueCount: null, note: '', exportedAt: null, crashes: 0, thumb: null, error: null, saved: true,
+  };
+}
+const save = async (rec) => { if (rec.saved) await store.putRecord(rec); };
+
+// rec の写真(blob)を数え、結果を rec と端末に書く。途中で止められたときは、開き直すと続きから数える
+async function analyze(rec, blob, forceCpu = false) {
   const t0 = Date.now();
   let src = null;
+  setBusy(true);
+  $('bar').value = 0;
   try {
-    if (!sessions.length) { msg.textContent = 'モデルを準備中…'; await makeSessions(); if (!sessions.length) throw new Error('モデルを準備できませんでした'); }
-    msg.textContent = '写真を読み込み中…';
-    mark('写真の読み込み');
-    src = await makeSource(file);
+    if (!sessions.length || (forceCpu && !mode.startsWith('wasm'))) await makeSessions(forceCpu);
+    setMsg('写真を読み込み中…');
+    src = await makeSource(blob);
+    rec.photo.width = src.W; rec.photo.height = src.H;
+    const appInfo = { version: cfgJson.version, mode, models: sessions.length, pipeline: P, userAgent: navigator.userAgent };
+    // 途中経過は、同じ版・同じ通し方のときだけ引き継ぐ
+    const same = rec.app && rec.app.version === appInfo.version && JSON.stringify(rec.app.pipeline) === JSON.stringify(P) && rec.app.models === appInfo.models;
+    let done = new Map();
+    if (rec.saved) { if (same) done = await store.loadCkpt(rec.id); else await store.clearCkpt(rec.id); }
+    if (done.size) log(`続きから数える(済んだ段 ${[...done.keys()].join(' ')})`);
+    rec.app = appInfo;
+    await save(rec);
+    const ck = { get: (k) => done.get(k), put: async (k, v) => { done.set(k, v); if (rec.saved) { try { await store.putCkpt(rec.id, k, v); } catch (e) { note('ckpt: ' + e); } } } };
     const runs = sessions.map((s) => (x) => runSession(s, x));
-    const r = await predict(src.getWindow, runs, src.H, src.W, CFG, (done, total, stage) => {
-      bar.value = done / total;
-      msg.textContent = `推論中… ${stage}(${done} タイル、${Math.round((Date.now() - t0) / 1000)} 秒)`;
-      mark(`推論 ${stage} ${done} タイル目`);
-    });
-    bar.value = 1;
-    const sec = ((Date.now() - t0) / 1000).toFixed(1), size = `${src.W}×${src.H}`;
+    const r = await predict(src.getWindow, runs, src.H, src.W, P, (d, total, stage) => {
+      $('bar').value = d / total;
+      setMsg(`数えています… ${stage}(${Math.round((Date.now() - t0) / 1000)} 秒)`);
+    }, ck);
+    $('bar').value = 1;
     note('推論が終わった');
-    if (q.get('keep') !== '1') { src.close(); src = null; }  // 元の写真と縮小版を、描く前に手放す(?keep=1 で手放さない)
-    // GPU で動かしたあとは、モデルを GPU から手放す(次の写真のときに作り直す)。GPU のメモリを持ったまま待つと、
-    // iPhone ではしばらくしてページごと止められたため。?hold=1 で持ち続ける
-    if (mode.startsWith('webgpu') && q.get('hold') !== '1') { for (const ss of sessions) { try { await ss.release(); } catch (e) { note('release: ' + e); } } sessions = []; note('GPU のモデルを手放した'); }
-    msg.textContent = `推論 ${sec} 秒(${mode}、写真 ${size})`;
-    if (!r.found) { cnt.textContent = '束が見つかりません'; mark('ok'); }
+    const seconds = +((Date.now() - t0) / 1000).toFixed(1);
+    rec.error = null;
+    if (!r.found) { rec.status = 'notfound'; rec.pred = null; rec.map = null; }
     else {
-      const ok = r.conf >= threshold;
-      cnt.textContent = `約 ${Math.round(r.count)} 枚`;
-      cf.innerHTML = `<span class="${ok ? 'ok' : 'ng'}">${ok ? '自信あり' : '自信なし(撮り直すか、別の面を撮ってください)'}</span><br>信頼度 ${r.conf.toFixed(2)} / 推定値 ${r.count.toFixed(1)}` +
-        (r.perModel.length > 1 ? `(モデルごと ${r.perModel.map((v) => v.toFixed(1)).join('・')})` : '');
-      // ページが落ちても結果が残るよう、先に保存する
-      try { localStorage.setItem('last2', JSON.stringify({ count: cnt.textContent, conf: cf.innerHTML, msg: msg.textContent })); localStorage.removeItem('lastImg'); } catch (e) { /* 無くてもよい */ }
-      mark('結果の描画');
-      await new Promise((res) => setTimeout(res, 50));  // 先に数字を画面に出す
-      if (q.get('draw') !== '0') { draw(r); try { localStorage.setItem('lastImg', out.toDataURL('image/jpeg', 0.8)); } catch (e) { /* 入らなければ無しでよい */ } }
-      note('結果を出した');
-      mark('ok');
+      rec.status = 'done';
+      rec.pred = { count: r.count, conf: r.conf, confident: r.conf >= threshold, threshold, perModel: r.perModel, width: r.width, spread: r.spread,
+        altDiff: r.altDiff, modelDiff: r.modelDiff, pitch: r.pitch, seconds, tiles: r.tiles };
     }
-  } catch (e) { msg.textContent = 'エラー: ' + (e && e.message ? e.message : e); log('エラー: ' + (e && e.stack ? e.stack : e)); }
-  finally {
-    if (src && q.get('keep') !== '1') src.close();
-    if (q.get('keep') !== '1') f.value = '';
-    f.disabled = false; btn.classList.remove('off');
-    setTimeout(() => note('終わってから 3 秒たった'), 3000);
+    // 先に数字を保存して画面に出す(このあとで止められても、結果が残るように)
+    let dq = null;
+    if (r.found && r.map) {
+      dq = quantizeDensity(r.map.density);
+      rec.map = { h: r.map.h, w: r.map.w, s: r.map.s, x0: r.map.x0, y0: r.map.y0, densityScale: dq.scale };
+      if (rec.saved) {
+        try { await store.putBlob(rec.id, 'density', dq.data.buffer); await store.putBlob(rec.id, 'mask', r.map.mask.buffer); }
+        catch (e) { log('マップを保存できません: ' + e); rec.map = null; }
+      }
+    }
+    await save(rec);
+    if (rec.saved) await store.clearCkpt(rec.id);
+    ls.del('active'); ls.set('shown', rec.id);
+    await showRecord(rec);
+    setMsg(`${seconds} 秒で数えました`);
+    // GPU で動かしたあとは、モデルを GPU から手放す(次の写真のときに作り直す)。GPU のメモリを持ったまま待つと、
+    // iPhone ではしばらくしてページごと止められたため
+    if (mode.startsWith('webgpu')) await releaseSessions();
+    if (r.found && r.map) {
+      // 重ね描きに失敗しても、数えた結果はそのまま残す
+      try {
+        await new Promise((res) => setTimeout(res, 30));
+        const image = await src.getWindow(r.map.s, r.map.x0, r.map.y0, r.map.h, r.map.w);
+        src.close(); src = null;
+        const ov = await renderOverlay(image, dq.data, dq.scale, r.map.mask, r.map.h, r.map.w, r.pitch);
+        rec.thumb = ov.thumb;
+        if (rec.saved && ov.blob) await store.putBlob(rec.id, 'overlay', await ov.blob.arrayBuffer());
+        await save(rec);
+        if (current && current.id === rec.id && ov.blob) setOverlay(ov.blob);
+      } catch (e) { log('重ね描きを作れません: ' + (e && e.message ? e.message : e)); }
+    }
+    note('結果を出した');
+  } catch (e) {
+    const text = e && e.message ? e.message : String(e);
+    rec.status = 'failed'; rec.error = text;
+    try { await save(rec); } catch (e2) { /* 無視 */ }
+    ls.del('active');
+    setMsg('数えられませんでした: ' + text);
+    log('エラー: ' + (e && e.stack ? e.stack : e));
+    await showRecord(rec);
+  } finally {
+    if (src) src.close();
+    if (forceCpu) { await releaseSessions(); mode = ''; }  // 次の写真では、また GPU から試す
+    setBusy(false);
   }
+}
+
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  setBusy(true);
+  $('result').hidden = true; current = null;
+  setMsg('写真を保存中…');
+  let rec, blob;
+  try {
+    const buf = await file.arrayBuffer();
+    rec = newRecord(file, buf.byteLength);
+    blob = new Blob([buf], { type: file.type || 'image/jpeg' });  // 選んだファイルは、あとで読めなくなることがあるので、読んだ中身から作る
+    try { await store.putBlob(rec.id, 'photo', buf); await store.putRecord(rec); ls.set('active', rec.id); }
+    catch (e) {
+      rec.saved = false; log('端末に保存できません(空きが足りない可能性)。この写真は記録に残りません: ' + e);
+      try { await store.deleteRecord(rec.id); } catch (e2) { /* 無視 */ }
+    }
+  } catch (e) { setMsg('写真を読めません: ' + e); setBusy(false); $('file').value = ''; return; }
+  $('file').value = '';
+  await analyze(rec, blob);
 };
 
-init().catch((e) => { msg.textContent = 'エラー: ' + e; log(String(e && e.stack ? e.stack : e)); });
+$('recount').onclick = async () => {
+  const rec = current;
+  if (!rec || busy) return;
+  const buf = await store.getBlob(rec.id, 'photo');
+  if (!buf) { setMsg('この記録の写真が端末にありません'); return; }
+  rec.status = 'running'; rec.crashes = 0;
+  await store.clearCkpt(rec.id); await store.putRecord(rec);
+  ls.set('active', rec.id);
+  $('result').hidden = true;
+  await analyze(rec, new Blob([buf], { type: rec.photo.type || 'image/jpeg' }));
+};
+
+// 数えている途中でページが止められていたら、続きから数える
+async function resumeIfNeeded() {
+  const id = ls.get('active');
+  if (!id) return false;
+  const rec = await store.getRecord(id);
+  if (!rec || rec.status !== 'running') { ls.del('active'); if (rec) ls.set('shown', id); return false; }
+  // 止められた回数は、起動のはじめ(モデルの準備の前)に数えてある
+  const buf = await store.getBlob(id, 'photo');
+  if (!buf || rec.crashes >= MAX_CRASHES) {
+    rec.status = 'failed'; rec.error = buf ? `数えている途中で ${rec.crashes} 回止められた` : '写真が端末に残っていない';
+    await store.putRecord(rec); ls.del('active');
+    await showRecord(rec);
+    setMsg('前の写真は数えきれませんでした。記録は「履歴」に残っています');
+    return false;
+  }
+  const cpu = rec.crashes >= GPU_CRASHES;
+  log(`前の写真の続きを数える(止められた回数 ${rec.crashes}${cpu ? '、CPU で' : ''})`);
+  setMsg('前の写真の続きを数えています…');
+  await analyze(rec, new Blob([buf], { type: rec.photo.type || 'image/jpeg' }), cpu);
+  return true;
+}
+
+// ---------- 結果の欄 ----------
+function setOverlay(blob) {
+  overlayBlob = blob;
+  const img = $('overlay');
+  if (img.src) URL.revokeObjectURL(img.src);
+  if (blob) { img.src = URL.createObjectURL(blob); img.hidden = false; } else { img.removeAttribute('src'); img.hidden = true; }
+}
+const fmtTime = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+function headline(rec) {
+  if (rec.status === 'done') return `約 ${Math.round(rec.pred.count)} 枚`;
+  return { notfound: '束が見つかりません', failed: '数えられませんでした', running: '数えている途中' }[rec.status] || rec.status;
+}
+
+async function showRecord(rec) {
+  current = rec;
+  $('result').hidden = false;
+  $('when').textContent = fmtTime(rec.createdAt) + (rec.saved === false ? '(端末に保存できなかった記録)' : '');
+  $('count').textContent = headline(rec);
+  const conf = $('conf'), detail = $('detail');
+  conf.textContent = ''; conf.className = ''; detail.textContent = '';
+  if (rec.status === 'done') {
+    const p = rec.pred;
+    conf.textContent = p.confident ? '自信あり' : '自信なし(撮り直すか、別の面を撮ってください)';
+    conf.className = p.confident ? 'ok' : 'ng';
+    detail.textContent = `信頼度 ${p.conf.toFixed(2)} / 推定値 ${p.count.toFixed(1)}` + (p.perModel.length > 1 ? `(モデルごと ${p.perModel.map((v) => v.toFixed(1)).join('・')})` : '') + ` / ${p.seconds} 秒`;
+  } else if (rec.status === 'notfound') detail.textContent = '束の側面が写るように撮り直してください';
+  else if (rec.error) detail.textContent = rec.error;
+  $('true').value = rec.trueCount ?? ''; $('note').value = rec.note || ''; $('saved').textContent = '';
+  setOverlay(null);
+  if (rec.saved !== false) {
+    const buf = await store.getBlob(rec.id, 'overlay');
+    if (buf && current === rec) setOverlay(new Blob([buf], { type: 'image/jpeg' }));
+  }
+  $('saveimg').disabled = false; $('del').disabled = rec.saved === false;
+}
+
+let saveTimer = null;
+function feedbackChanged() {
+  const rec = current;
+  if (!rec) return;
+  const v = $('true').value.trim();
+  rec.trueCount = v === '' || !isFinite(+v) || +v < 0 ? null : Math.round(+v);
+  rec.note = $('note').value.trim();
+  rec.exportedAt = null;  // 直したら、もう一度書き出す対象にする
+  clearTimeout(saveTimer);
+  dirty = rec;
+  saveTimer = setTimeout(flushSave, 300);
+}
+let dirty = null;
+async function flushSave() {
+  const rec = dirty;
+  if (!rec) return;
+  dirty = null; clearTimeout(saveTimer);
+  try { await save(rec); $('saved').textContent = rec.saved === false ? '' : '保存しました'; } catch (e) { $('saved').textContent = '保存できません: ' + e; }
+}
+addEventListener('pagehide', flushSave);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+$('true').oninput = feedbackChanged; $('note').oninput = feedbackChanged;
+
+// ファイルを渡す。共有(iPhone では「画像を保存」「ファイルに保存」などが出る)を試し、使えなければダウンロードにする
+async function deliver(blob, name, preferShare = true) {
+  const file = new File([blob], name, { type: blob.type });
+  if (preferShare && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return 'shared'; }
+    catch (e) { if (e && e.name === 'AbortError') return 'cancel'; log('共有できません: ' + e); }
+  }
+  const a = document.createElement('a'), url = URL.createObjectURL(blob);
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return 'download';
+}
+
+$('saveimg').onclick = async () => {
+  if (!current) return;
+  if (!overlayBlob) { $('saved').textContent = '保存できる画像がありません'; return; }
+  await deliver(overlayBlob, `panel-${current.id}.jpg`);
+};
+
+$('del').onclick = async () => {
+  const rec = current;
+  if (!rec) return;
+  if ($('del').dataset.sure !== rec.id) { $('del').dataset.sure = rec.id; $('del').textContent = 'もう一度押すと消します(写真と結果が端末から消えます)'; setTimeout(() => { $('del').dataset.sure = ''; $('del').textContent = 'この記録を消す'; }, 4000); return; }
+  $('del').dataset.sure = ''; $('del').textContent = 'この記録を消す';
+  await store.deleteRecord(rec.id);
+  if (ls.get('shown') === rec.id) ls.del('shown');
+  current = null; $('result').hidden = true; setOverlay(null);
+  setMsg('記録を消しました');
+};
+
+// ---------- 履歴と書き出し ----------
+const mb = (n) => (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + ' MB';
+
+async function renderHistory() {
+  const recs = await store.listRecords(), list = $('list');
+  const pending = recs.filter((r) => !r.exportedAt), est = await store.estimate();
+  $('histsum').textContent = `記録 ${recs.length} 件(まだ書き出していない ${pending.length} 件、実際の枚数あり ${recs.filter((r) => r.trueCount !== null && r.trueCount !== undefined).length} 件)` +
+    (est && est.usage ? `\n端末の使用量 ${mb(est.usage)}` : '');
+  $('export-new').disabled = !pending.length; $('export-all').disabled = !recs.length;
+  $('purge').disabled = !recs.some((r) => r.exportedAt);
+  list.textContent = '';
+  for (const rec of recs) {
+    const row = document.createElement('div'); row.className = 'item';
+    const pic = document.createElement(rec.thumb ? 'img' : 'div');
+    if (rec.thumb) pic.src = rec.thumb; else pic.className = 'ph';
+    const main = document.createElement('div'); main.className = 'main';
+    const t = document.createElement('div'); t.className = 't'; t.textContent = headline(rec);
+    if (rec.status === 'done') { const b = document.createElement('span'); b.className = 'badge ' + (rec.pred.confident ? 'ok' : 'ng'); b.textContent = rec.pred.confident ? '自信あり' : '自信なし'; t.appendChild(b); }
+    const s = document.createElement('div'); s.className = 's';
+    s.textContent = `${fmtTime(rec.createdAt)} ・ 実際 ${rec.trueCount ?? '未入力'}${rec.note ? ' ・ ' + rec.note : ''}${rec.exportedAt ? ' ・ 書き出し済み' : ''}`;
+    main.append(t, s); row.append(pic, main);
+    row.onclick = async () => { if (busy) return; showTab('count'); await showRecord(rec); };
+    list.appendChild(row);
+  }
+}
+
+async function buildZip(all) {
+  let recs = (await store.listRecords()).filter((r) => (all || !r.exportedAt) && r.status !== 'running').reverse();  // 古い順
+  if (all && zipAllAfter) recs = recs.filter((r) => r.id > zipAllAfter);  // 「すべて」の続き
+  const pick = [];
+  let size = 0;
+  for (const r of recs) { if (pick.length && size + sizeOf(r) > ZIP_LIMIT) break; pick.push(r); size += sizeOf(r); }
+  if (!pick.length) return;
+  $('exportbox').hidden = false; $('zip-share').disabled = true; $('zip-dl').disabled = true;
+  $('exportmsg').textContent = `zip を作っています…(${pick.length} 件)`;
+  try {
+    const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
+    const root = `panel-feedback-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const parts = await feedbackZipParts(pick, store.getBlob, root);
+    const blob = new Blob(parts, { type: 'application/zip' });
+    zipFile = { blob, name: root + '.zip', ids: pick.map((r) => r.id) };
+    zipAllAfter = all && pick.length < recs.length ? pick[pick.length - 1].id : null;
+    $('zip-done').hidden = true;
+    $('exportmsg').textContent = `${pick.length} 件を zip にまとめました(${mb(blob.size)})。下のどちらかで取り出してください。` +
+      (pick.length < recs.length ? `\n大きさの上限のため、残り ${recs.length - pick.length} 件は入っていません。取り出したあと、もう一度同じボタンでまとめてください。` : '');
+    $('zip-share').disabled = !(navigator.canShare && navigator.canShare({ files: [new File([blob], zipFile.name, { type: blob.type })] }));
+    $('zip-dl').disabled = false;
+  } catch (e) { $('exportmsg').textContent = 'zip を作れません: ' + (e && e.message ? e.message : e); log('zip: ' + (e && e.stack ? e.stack : e)); }
+}
+$('export-new').onclick = () => buildZip(false);
+$('export-all').onclick = () => buildZip(true);
+
+async function zipOut(share) {
+  if (!zipFile) return;
+  const how = await deliver(zipFile.blob, zipFile.name, share);
+  if (how === 'cancel') return;
+  // 共有は、渡せたことが分かる。ファイルへの保存は分からないので、使う人に確かめてから印を付ける
+  if (how === 'shared') await markExported(); else $('zip-done').hidden = false;
+}
+async function markExported() {
+  if (!zipFile) return;
+  const at = new Date().toISOString();
+  for (const id of zipFile.ids) { const r = await store.getRecord(id); if (r) { r.exportedAt = at; await store.putRecord(r); if (current && current.id === id) current.exportedAt = at; } }
+  $('exportmsg').textContent = `${zipFile.ids.length} 件を書き出し済みにしました。`;
+  $('zip-done').hidden = true; $('zip-share').disabled = true; $('zip-dl').disabled = true;
+  zipFile = null;
+  await renderHistory();
+}
+$('zip-done').onclick = markExported;
+$('zip-share').onclick = () => zipOut(true);
+$('zip-dl').onclick = () => zipOut(false);
+
+$('purge').onclick = async () => {
+  const b = $('purge');
+  if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'もう一度押すと、書き出し済みの記録を消します'; setTimeout(() => { b.dataset.sure = ''; b.textContent = '書き出し済みの記録を端末から消す'; }, 4000); return; }
+  b.dataset.sure = ''; b.textContent = '書き出し済みの記録を端末から消す';
+  for (const r of await store.listRecords()) if (r.exportedAt) { await store.deleteRecord(r.id); if (current && current.id === r.id) { current = null; $('result').hidden = true; } }
+  zipFile = null; zipAllAfter = null; $('exportbox').hidden = true; ls.del('shown');
+  await renderHistory();
+};
+
+// ---------- 情報と更新 ----------
+async function renderInfo() {
+  const est = await store.estimate();
+  $('info').textContent = `版 ${cfgJson ? cfgJson.version : '-'}\n実行 ${mode || '-'}${wantCpu() ? '(CPU に固定)' : ''}\n` +
+    `オフライン ${navigator.serviceWorker && navigator.serviceWorker.controller ? '可' : '不可(通信のある所でもう一度開く)'}` +
+    (est && est.usage ? `\n端末の使用量 ${mb(est.usage)}` : '');
+  $('toggle-ep').textContent = ls.get('ep') === 'wasm' ? 'GPU を使う(速い)' : 'CPU で数える(遅いが安定)';
+}
+$('toggle-ep').onclick = async () => {
+  if (busy) return;
+  if (ls.get('ep') === 'wasm') ls.del('ep'); else ls.set('ep', 'wasm');
+  mode = ''; await releaseSessions();
+  await renderInfo();
+};
+
+let swReg = null;
+async function setupServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const had = !!navigator.serviceWorker.controller;
+  // 新しい版に入れ替わったら、読み直して新しい版で動かす(数えている途中なら、終わってから)
+  // 新しい版に入れ替わったら、読み直して新しい版で動かす。開いた直後なら自動で、使っている途中なら押してもらう
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!had) return;
+    if (!busy && !dirty && !zipFile && Date.now() - startedAt < 8000) { location.reload(); return; }
+    reloadWanted = true;
+    $('banner').textContent = '新しい版があります。ここを押すと読み直します'; $('banner').hidden = false;
+  });
+  $('banner').onclick = async () => { if (busy) return; await flushSave(); location.reload(); };
+  try {
+    swReg = await navigator.serviceWorker.register('sw.js');
+    // 保存が済むのを待つ。保存に失敗しても起動は続ける
+    await Promise.race([navigator.serviceWorker.ready, new Promise((res) => setTimeout(res, 4000))]);
+  } catch (e) { log('オフライン用の保存に失敗: ' + e); }
+}
+$('update').onclick = async () => {
+  if (!swReg) { $('info').textContent += '\nこの環境では更新を確かめられません'; return; }
+  try { await swReg.update(); $('info').textContent += swReg.installing || swReg.waiting ? '\n新しい版を取り込んでいます…' : '\n最新の版です'; }
+  catch (e) { $('info').textContent += '\n更新を確かめられません(通信なし?)'; }
+};
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && swReg && !busy) swReg.update().catch(() => {}); });
+
+// ---------- 起動 ----------
+async function init() {
+  const notes = ls.get('notes');
+  if (notes) { log('前回の経過:' + notes); ls.del('notes'); }
+  await setupServiceWorker();
+  // サービスワーカーが付けるヘッダでスレッドが使えるようになるので、効いていなければ 1 回だけ読み直す
+  if (!self.crossOriginIsolated && navigator.serviceWorker && navigator.serviceWorker.controller && !sessionStorage.getItem('reloaded')) {
+    sessionStorage.setItem('reloaded', '1');
+    location.reload();
+    return;
+  }
+  cfgJson = await (await fetch('config.json')).json();
+  threshold = cfgJson.threshold;
+  P = { ...CFG, ...(cfgJson.pipeline || {}) };
+  ort.env.wasm.wasmPaths = new URL('./ort/', location.href).href;
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+  store.persist().then((ok) => log(`端末の記録の保護 ${ok ? 'あり' : 'なし(空きが減ると、端末が記録を消すことがある)'}`));
+  let pending = null;
+  try {
+    const id = ls.get('active');
+    pending = id ? await store.getRecord(id) : null;
+    // 数えている途中で止められた写真。モデルの準備の途中でまた止められても回数が進むよう、ここで数える
+    if (pending && pending.status === 'running') { pending.crashes = (pending.crashes || 0) + 1; await store.putRecord(pending); }
+    // 途中のまま取り残された記録は、数えきれなかった記録にそろえる
+    for (const r of await store.listRecords()) if (r.status === 'running' && r.id !== id) { r.status = 'failed'; r.error = r.error || '途中で終わった'; await store.putRecord(r); }
+  } catch (e) { log('記録の置き場を開けません: ' + e); }
+  // モデルの準備の途中で続けて止められたら、CPU から始める
+  const boots = +(ls.get('boot') || 0);
+  ls.set('boot', String(boots + 1));
+  const cpuFirst = boots >= 2 || (pending && pending.status === 'running' && pending.crashes >= GPU_CRASHES);
+  if (boots >= 2) log('準備の途中で続けて止められたので、CPU で動かします');
+  await makeSessions(!!cpuFirst);
+  ls.del('boot');
+  $('bar').value = 0;
+  log(`版 ${cfgJson.version} / スレッド ${ort.env.wasm.numThreads}`);
+  setBusy(false);
+  setMsg('束の側面を、積み上がる方向が縦になるように撮ってください');
+  if (await resumeIfNeeded()) return;
+  // 直前に出していた結果を出し直す(数えたあとにページが読み直されても、結果が残るように)
+  const shown = ls.get('shown');
+  if (shown && !current) { const rec = await store.getRecord(shown); if (rec) await showRecord(rec); }
+}
+
+init().catch((e) => { setMsg('エラー: ' + (e && e.message ? e.message : e)); log(String(e && e.stack ? e.stack : e)); });

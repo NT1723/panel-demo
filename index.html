@@ -8,24 +8,109 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <title>パネル枚数カウント</title>
 <style>
-body{font-family:-apple-system,sans-serif;margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px 24px;background:#111;color:#eee;text-align:center}
-label.btn{display:block;background:#2a7de1;color:#fff;font-size:22px;padding:22px;border-radius:14px;margin:12px 0}
-label.btn.off{background:#444;color:#999}
+:root{color-scheme:dark;--bg:#111;--card:#1c1c1e;--line:#333;--text:#eee;--sub:#9a9a9f;--blue:#2a7de1;--ok:#5fd38a;--ng:#ffb347;--bad:#ff6b6b}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;margin:0;background:var(--bg);color:var(--text);
+  padding:calc(12px + env(safe-area-inset-top)) 16px calc(76px + env(safe-area-inset-bottom));-webkit-text-size-adjust:100%}
+h1{font-size:18px;margin:4px 0 12px;text-align:center}
+h2{font-size:15px;margin:20px 0 8px;color:var(--sub);font-weight:600}
+button,label.btn{font:inherit;display:block;width:100%;border:0;border-radius:12px;padding:14px;margin:8px 0;background:#2c2c2e;color:var(--text);text-align:center;font-size:16px;cursor:pointer}
+button.primary,label.btn{background:var(--blue);color:#fff}
+label.btn{font-size:21px;padding:22px}
+button.danger{color:var(--bad)}
+button:disabled,label.btn.off{background:#333;color:#777}
+.row{display:flex;gap:8px}.row>*{flex:1}
 input[type=file]{display:none}
-#count{font-size:72px;font-weight:700;margin:8px 0 0}
-#conf{font-size:20px;margin:4px 0 12px}
-.ok{color:#5fd38a}.ng{color:#ffb347}
-canvas{max-width:100%;border-radius:8px}
-#msg{font-size:18px;margin:16px 0;color:#bbb;white-space:pre-wrap}
-#info{font-size:12px;color:#888;margin-top:20px;white-space:pre-wrap;text-align:left}
-progress{width:100%;height:10px}
+input[type=text],input[type=number]{font:inherit;font-size:17px;width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#000;color:var(--text)}
+progress{width:100%;height:8px}
+.card{background:var(--card);border-radius:14px;padding:14px;margin:12px 0}
+#msg{font-size:15px;margin:10px 0;color:var(--sub);white-space:pre-wrap;text-align:center}
+#count{font-size:64px;font-weight:700;text-align:center;line-height:1.1}
+#conf{font-size:20px;text-align:center;margin:4px 0}
+#detail{font-size:13px;color:var(--sub);text-align:center;margin-bottom:8px}
+.ok{color:var(--ok)}.ng{color:var(--ng)}.bad{color:var(--bad)}
+#overlay{display:block;max-width:100%;margin:8px auto;border-radius:8px}
+.field{margin:10px 0}.field label{display:block;font-size:13px;color:var(--sub);margin-bottom:4px}
+#saved{font-size:12px;color:var(--ok);height:16px;text-align:right}
+.item{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.item img,.item .ph{width:54px;height:72px;object-fit:cover;border-radius:6px;background:#000;flex:none}
+.item .main{flex:1;min-width:0}.item .t{font-size:17px;font-weight:600}.item .s{font-size:12px;color:var(--sub)}
+.badge{display:inline-block;font-size:11px;border-radius:6px;padding:1px 6px;margin-left:6px;background:#333;color:var(--sub);font-weight:400}
+.note{font-size:13px;color:var(--sub);white-space:pre-wrap}
+#banner{position:fixed;left:12px;right:12px;top:calc(8px + env(safe-area-inset-top));background:var(--blue);color:#fff;border-radius:12px;padding:12px;font-size:15px;text-align:center;z-index:5}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#1a1a1c;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{margin:0;border-radius:0;background:none;color:var(--sub);font-size:13px;padding:14px 0}
+nav button.on{color:#fff;font-weight:700}
+#log{font-size:11px;color:#888;white-space:pre-wrap;word-break:break-all}
+ul{padding-left:20px;margin:6px 0}li{margin:4px 0;font-size:14px}
 </style></head><body>
-<h2>パネル枚数カウント</h2>
-<label class="btn off" id="btn">写真を撮る / 選ぶ<input id="f" type="file" accept="image/*" disabled></label>
-<progress id="bar" max="1" value="0"></progress>
-<div id="msg">準備中…</div>
-<div id="count"></div><div id="conf"></div>
-<canvas id="out" hidden></canvas>
-<div id="info"></div>
+<div id="banner" hidden></div>
+<h1>パネル枚数カウント</h1>
+
+<section id="tab-count">
+  <label class="btn off" id="btn">写真を撮る / 選ぶ<input id="file" type="file" accept="image/*" disabled></label>
+  <progress id="bar" max="1" value="0"></progress>
+  <div id="msg">準備中…</div>
+  <div class="card" id="result" hidden>
+    <div id="when" class="note" style="text-align:center"></div>
+    <div id="count"></div>
+    <div id="conf"></div>
+    <div id="detail"></div>
+    <img id="overlay" alt="検出の重ね描き" hidden>
+    <div class="field"><label for="true">実際の枚数(数えたら入れてください)</label><input id="true" type="number" inputmode="numeric" min="0" step="1" placeholder="例: 85"></div>
+    <div class="field"><label for="note">メモ(撮り方、気づいたこと)</label><input id="note" type="text" placeholder="例: 見下ろし、角が写っている"></div>
+    <div id="saved"></div>
+    <div class="row"><button id="saveimg">画像を保存 / 共有</button><button id="recount">数え直す</button></div>
+    <button id="del" class="danger">この記録を消す</button>
+  </div>
+  <div class="card note" id="tips">
+    撮り方のこつ
+    <ul>
+      <li>束の側面を、正面から、積み上がる方向が縦になるように撮る。</li>
+      <li>見下ろしや見上げ(束の上面や下面が写る構図)は、枚数を外しやすい。</li>
+      <li>「自信なし」のときは、撮り直すか、束の別の面を撮る。</li>
+    </ul>
+  </div>
+</section>
+
+<section id="tab-history" hidden>
+  <div class="card">
+    <div id="histsum" class="note"></div>
+    <button id="export-new" class="primary">まだ書き出していない記録を zip にまとめる</button>
+    <button id="export-all">すべての記録を zip にまとめる</button>
+    <div id="exportbox" hidden>
+      <div id="exportmsg" class="note"></div>
+      <div class="row"><button id="zip-share" class="primary">共有で渡す</button><button id="zip-dl">ファイルに保存</button></div>
+      <button id="zip-done" hidden>保存できた(書き出し済みにする)</button>
+    </div>
+    <button id="purge" class="danger">書き出し済みの記録を端末から消す</button>
+  </div>
+  <div id="list"></div>
+</section>
+
+<section id="tab-info" hidden>
+  <div class="card">
+    <div id="info" class="note"></div>
+    <div class="row"><button id="update">更新を確かめる</button><button id="toggle-ep"></button></div>
+  </div>
+  <div class="card note">
+    表示の見方
+    <ul>
+      <li><b>約 ○○ 枚</b>: 推定の枚数。正確な枚数は、人が数えて確かめる。</li>
+      <li><b>自信あり / 自信なし</b>: 自信なしのときは、撮り直すか、束の別の面を撮る。ぼけた写真、凹凸のある面、斜めからの近接は、自信なしになりやすい。</li>
+      <li><b>重ね描き</b>: 白い線が束の範囲。色は、パネルと判定した強さ(青 = 無し → 緑 → 黄 → 赤 = 強い)。</li>
+    </ul>
+    記録と書き出し
+    <ul>
+      <li>写真と結果は、この端末の中だけに保存される。外へは送らない。</li>
+      <li>実際の枚数を入れて「履歴」から zip にまとめると、精度の改善に使える形で取り出せる。</li>
+      <li>ホーム画面のアイコンを消すと、端末の中の記録も消える。消す前に書き出す。</li>
+    </ul>
+  </div>
+  <div class="card"><div class="note">動作の記録</div><div id="log"></div></div>
+</section>
+
+<nav><button data-tab="count" class="on">数える</button><button data-tab="history">履歴</button><button data-tab="info">情報</button></nav>
 <script type="module" src="app.js"></script>
 </body></html>
