@@ -1,10 +1,11 @@
+import * as ort from './ort/ort.webgpu.min.mjs';
 import { predict, CFG } from './pipeline.js';
 
 const $ = (id) => document.getElementById(id);
 const f = $('f'), btn = $('btn'), msg = $('msg'), cnt = $('count'), cf = $('conf'), out = $('out'), bar = $('bar'), info = $('info');
 const q = new URLSearchParams(location.search);
 const T = CFG.tile;
-let mode = '', threshold = 0.5, cfgJson = null;
+let sessions = [], mode = '', threshold = 0.5, cfgJson = null;
 const logLines = [];
 const log = (s) => { logLines.push(s); info.textContent = logLines.join('\n'); };
 const mark = (s) => { try { localStorage.setItem('stage', s); } catch (e) { /* 無くてもよい */ } };
@@ -49,55 +50,51 @@ async function loadModelRaw(parts, label) {
   return all;
 }
 
-// 推論はワーカーで行う。ワーカーは、写真 1 枚を数え終えるたびに止めて捨てる(?worker=keep で使い回す)
-let engine = null;  // { worker, n, call }
-function startWorker() {
-  const worker = new Worker('worker.js', { type: 'module' });
-  const pending = new Map();
-  let seq = 0;
-  worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.type === 'lost') { note('GPU device lost: ' + m.message); return; }
-    const p = pending.get(m.id);
-    if (!p) return;
-    pending.delete(m.id);
-    if (m.type === 'error') p.reject(new Error(m.message)); else p.resolve(m);
-  };
-  worker.onerror = (e) => { note('worker error: ' + (e.message || e)); for (const p of pending.values()) p.reject(new Error('ワーカーの異常: ' + (e.message || ''))); pending.clear(); };
-  const call = (msg, transfer = []) => new Promise((resolve, reject) => { const id = ++seq; pending.set(id, { resolve, reject }); worker.postMessage({ ...msg, id }, transfer); });
-  return { worker, call };
-}
-function stopEngine() { if (engine) { engine.worker.terminate(); engine = null; } }
-
-// 試す順は、GPU の半精度、GPU の単精度、CPU の単精度。?ep=wasm で CPU に固定、?models=1 で 1 モデルだけ
-async function makeEngine(test) {
-  const want = mode ? [mode.split(' ')].concat(mode.startsWith('wasm') ? [] : [['wasm', 'fp32']])
-    : q.get('ep') === 'wasm' ? [['wasm', 'fp32']]
+// 試す順: GPU(半精度)→ GPU(単精度)→ CPU(単精度)。?ep=wasm で CPU に固定、?models=1 で 1 モデルだけ
+async function makeSessions() {
+  const want = q.get('ep') === 'wasm' ? [['wasm', 'fp32']]
     : q.get('ep') === 'webgpu32' ? [['webgpu', 'fp32'], ['wasm', 'fp32']]
     : navigator.gpu ? [['webgpu', 'fp16'], ['webgpu', 'fp32'], ['wasm', 'fp32']] : [['wasm', 'fp32']];
   const set = q.get('set') === 'alt' && cfgJson.alt ? cfgJson.alt : cfgJson.models;  // ?set=alt で、比べるための別の組
   const nModels = Math.min(+(q.get('models') || 99), set.length);
-  const cache = q.get('cache') || 'simple';
-  const first = !mode;
+  if (mode) { const [e0, p0] = mode.split(' '); want.length = 0; want.push([e0, p0]); if (e0 !== 'wasm') want.push(['wasm', 'fp32']); }  // 作り直しのときは、前に動いた実行から
   for (const [ep, prec] of want) {
-    let eng = null;
+    const made = [];
     try {
-      mark(`モデルの準備(${ep} ${prec})`);
-      const models = [];
-      for (let i = 0; i < nModels; i++) models.push(await loadModel(set[i][prec], `モデル ${i + 1}/${nModels} を読み込み中(${prec})`));
-      msg.textContent = `モデルを準備中(${ep} ${prec})…`;
-      eng = startWorker();
-      const r = await eng.call({ type: 'init', models, ep, cache, test, threads: ep === 'wasm' && self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1,
-        wasmPaths: new URL('./ort/', location.href).href });
-      if (first) log(`実行: ${ep} ${prec}${ep === 'webgpu' ? ' cache=' + cache : ''} / ${set === cfgJson.alt ? '別の組' : '標準の組'} / モデル ${nModels}` + (test ? ` / 1 タイル ${r.ms.toFixed(0)} ms` : ''));
-      mode = `${ep} ${prec}`;
-      engine = { ...eng, n: nModels };
+      for (let i = 0; i < nModels; i++) {
+        mark(`モデル ${i + 1} の準備(${ep} ${prec})`);
+        const data = await loadModel(set[i][prec], `モデル ${i + 1}/${nModels} を読み込み中(${prec})`);
+        msg.textContent = `モデル ${i + 1}/${nModels} を準備中(${ep} ${prec})…`;
+        // GPU のバッファの使い回し方。形を固定したモデルでは 'simple'(同じ大きさだけ使い回す)が GPU のメモリを抑える。
+        // ?cache=bucket(実行系の既定)/ disabled / lazyRelease で切り替え
+        const epOpt = ep === 'webgpu' ? { name: 'webgpu', storageBufferCacheMode: q.get('cache') || 'simple' } : ep;
+        const s = await ort.InferenceSession.create(data, { executionProviders: [epOpt], graphOptimizationLevel: 'all' });
+        made.push(s);
+      }
+      // 1 回通して、実際に動くことを確かめる(GPU は、作れても通すと落ちることがある)
+      mark(`試し通し(${ep} ${prec})`);
+      const t0 = performance.now();
+      for (const s of made) await runSession(s, new Float32Array(3 * T * T));
+      const t1 = performance.now();
+      for (const s of made) await runSession(s, new Float32Array(3 * T * T));
+      if (!mode) log(`実行: ${ep} ${prec}${ep === 'webgpu' ? ' cache=' + (q.get('cache') || 'simple') : ''} / ${set === cfgJson.alt ? '別の組' : '標準の組'} / モデル ${made.length} / 1 タイル ${((performance.now() - t1) / made.length).toFixed(0)} ms(初回 ${((t1 - t0) / made.length).toFixed(0)} ms)`);
+      sessions = made; mode = `${ep} ${prec}`;
+      try { if (ep === 'webgpu' && ort.env.webgpu && ort.env.webgpu.device) ort.env.webgpu.device.lost.then((i) => { note('GPU device lost: ' + (i && i.message)); log('GPU device lost: ' + (i && i.message)); }); } catch (e) { /* 無くてもよい */ }
       return;
     } catch (err) {
       log(`${ep} ${prec} は使えません: ${err && err.message ? err.message : err}`);
-      if (eng) eng.worker.terminate();
+      for (const s of made) { try { await s.release(); } catch (e) { /* 無視 */ } }
     }
   }
+}
+
+async function runSession(s, x) {
+  const t = new ort.Tensor('float32', x, [1, 3, T, T]);
+  const o = (await s.run({ rgb: t })).out;
+  const d = await o.getData();
+  if (o.dispose) o.dispose();
+  if (t.dispose) t.dispose();
+  return d;
 }
 
 async function init() {
@@ -128,13 +125,14 @@ async function init() {
   }
   cfgJson = await (await fetch('config.json')).json();
   threshold = cfgJson.threshold;
-  await makeEngine(true);  // どの実行が使えるかを確かめる
-  if (!engine) { msg.textContent = 'モデルを準備できませんでした'; return; }
-  if (q.get('worker') !== 'keep') stopEngine();  // 確かめたら、いったん捨てる
+  ort.env.wasm.wasmPaths = new URL('./ort/', location.href).href;
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+  await makeSessions();
+  if (!sessions.length) { msg.textContent = 'モデルを準備できませんでした'; return; }
   bar.value = 0;
   mark('ok');
   msg.textContent = '束の側面を、積み上がる方向が縦になるように撮ってください';
-  log(`ワーカー ${q.get('worker') === 'keep' ? '使い回し' : '写真ごと'}` + (navigator.serviceWorker && navigator.serviceWorker.controller ? ' / オフライン可' : ' / (再読み込みでオフライン可)') + ` / 版 ${cfgJson.version}`);
+  log(`スレッド ${ort.env.wasm.numThreads}` + (navigator.serviceWorker && navigator.serviceWorker.controller ? ' / オフライン可' : ' / (再読み込みでオフライン可)') + ` / 版 ${cfgJson.version}`);
   f.disabled = false; btn.classList.remove('off');
 }
 
@@ -207,12 +205,11 @@ f.onchange = async () => {
   const t0 = Date.now();
   let src = null;
   try {
-    if (!engine) { await makeEngine(false); if (!engine) throw new Error('モデルを準備できませんでした'); }
+    if (!sessions.length) { msg.textContent = 'モデルを準備中…'; await makeSessions(); if (!sessions.length) throw new Error('モデルを準備できませんでした'); }
     msg.textContent = '写真を読み込み中…';
     mark('写真の読み込み');
     src = await makeSource(file);
-    const eng = engine;
-    const runs = Array.from({ length: eng.n }, (_, i) => async (x) => (await eng.call({ type: 'run', model: i, x: x.slice() })).out);
+    const runs = sessions.map((s) => (x) => runSession(s, x));
     const r = await predict(src.getWindow, runs, src.H, src.W, CFG, (done, total, stage) => {
       bar.value = done / total;
       msg.textContent = `推論中… ${stage}(${done} タイル、${Math.round((Date.now() - t0) / 1000)} 秒)`;
@@ -222,8 +219,9 @@ f.onchange = async () => {
     const sec = ((Date.now() - t0) / 1000).toFixed(1), size = `${src.W}×${src.H}`;
     note('推論が終わった');
     if (q.get('keep') !== '1') { src.close(); src = null; }  // 元の写真と縮小版を、描く前に手放す(?keep=1 で手放さない)
-    // 数え終えたら、ワーカーごと捨てる(?worker=keep で使い回す)
-    if (q.get('worker') !== 'keep') { stopEngine(); note('ワーカーを止めた'); }
+    // GPU で動かしたあとは、モデルを GPU から手放す(次の写真のときに作り直す)。GPU のメモリを持ったまま待つと、
+    // iPhone ではしばらくしてページごと止められたため。?hold=1 で持ち続ける
+    if (mode.startsWith('webgpu') && q.get('hold') !== '1') { for (const ss of sessions) { try { await ss.release(); } catch (e) { note('release: ' + e); } } sessions = []; note('GPU のモデルを手放した'); }
     msg.textContent = `推論 ${sec} 秒(${mode}、写真 ${size})`;
     if (!r.found) { cnt.textContent = '束が見つかりません'; mark('ok'); }
     else {
@@ -239,13 +237,12 @@ f.onchange = async () => {
       note('結果を出した');
       mark('ok');
     }
-  } catch (e) { stopEngine(); msg.textContent = 'エラー: ' + (e && e.message ? e.message : e); log('エラー: ' + (e && e.stack ? e.stack : e)); }
+  } catch (e) { msg.textContent = 'エラー: ' + (e && e.message ? e.message : e); log('エラー: ' + (e && e.stack ? e.stack : e)); }
   finally {
     if (src && q.get('keep') !== '1') src.close();
     if (q.get('keep') !== '1') f.value = '';
     f.disabled = false; btn.classList.remove('off');
     setTimeout(() => note('終わってから 3 秒たった'), 3000);
-    setTimeout(() => note('終わってから 15 秒たった'), 15000);
   }
 };
 
