@@ -1,5 +1,5 @@
 // オフライン用。同じ出どころの GET は、キャッシュにあればそれを返し、無ければ取ってきてキャッシュに入れる。
-const APP = 'app-1795992750', BIG = 'big-137ba2456962';
+const APP = 'app-1795996038', BIG = 'big-1ea0ff9abc16';
 const SMALL = ['./', 'index.html', 'app.js', 'pipeline.js', 'config.json', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png',
   'ort/ort.webgpu.min.mjs', 'ort/ort-wasm-simd-threaded.asyncify.mjs'];
 const isBig = (url) => /(\.wasm|\.onnx\.\d+)$/.test(new URL(url).pathname);
