@@ -5,7 +5,7 @@
 // 通し方の項目は infer.py の Variant と同じ意味:
 //   wholeReduce(粗い段の縮め方)、shareCoarse(粗い段を 1 つ目のモデルだけで通す)、mainPitch(本段のピッチ)、
 //   altRatio(数え直しのピッチの比。0 で数え直さない)、maxWidth(本段で切り出す幅の上限。0 で絞らない)
-export const CFG = { mainPitch: 14, altRatio: 9 / 14, tile: 512, overlap: 128, readQ: 0.6, wholeReduce: 4, shareCoarse: false, maxWidth: 0 };
+export const CFG = { mainPitch: 14, altRatio: 9 / 14, tile: 512, overlap: 128, readQ: 0.6, wholeReduce: 4, shareCoarse: false, maxWidth: 0, pickMass: false };
 
 const ceil32 = (v) => Math.max(64, Math.ceil(v / 32) * 32);
 
@@ -48,8 +48,9 @@ async function forward(run, rgba, h, w, cfg, tick) {
   return acc;
 }
 
-// 領域(ロジット > 0)のうち、面積が最大のひとかたまり(8 近傍)
-function largestComponent(region, h, w) {
+// 領域(ロジット > 0)のうち、ひとかたまり(8 近傍)を選ぶ。density を渡すと、重みの和が最大のかたまり
+// (板がいちばん多く写っている、最も確かな束)。渡さなければ、面積が最大のかたまり
+function largestComponent(region, h, w, density) {
   const n = h * w, lab = new Int32Array(n), stack = new Int32Array(n);
   let best = 0, bestArea = 0, cur = 0;
   for (let p = 0; p < n; p++) {
@@ -59,7 +60,7 @@ function largestComponent(region, h, w) {
     stack[sp++] = p; lab[p] = cur;
     while (sp) {
       const q = stack[--sp], qy = (q / w) | 0, qx = q - qy * w;
-      area++;
+      area += density ? density[q] : 1;
       for (let dy = -1; dy <= 1; dy++) {
         const yy = qy + dy;
         if (yy < 0 || yy >= h) continue;
@@ -71,7 +72,7 @@ function largestComponent(region, h, w) {
         }
       }
     }
-    if (area > bestArea) { bestArea = area; best = cur; }
+    if (!best || area > bestArea) { bestArea = area; best = cur; }
   }
   const mask = new Uint8Array(n);
   if (best) for (let p = 0; p < n; p++) mask[p] = lab[p] === best ? 1 : 0;
@@ -84,7 +85,7 @@ function quantile(sorted, q) {
 }
 
 function read(out, h, w, cfg) {
-  const n = h * w, mask = largestComponent(out.subarray(n, 2 * n), h, w);
+  const n = h * w, mask = largestComponent(out.subarray(n, 2 * n), h, w, cfg && cfg.pickMass ? out.subarray(0, n) : null);
   const col = new Float32Array(w), s = new Float32Array(w), height = new Float32Array(w);
   const lp = [];
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
