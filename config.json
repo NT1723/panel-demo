@@ -1,1 +1,1 @@
-{"threshold": 0.6846, "pipeline": {"shareCoarse": true}, "models": [{"fp16": ["models/m0_fp16.onnx.0"], "fp32": ["models/m0_fp32.onnx.0"]}, {"fp16": ["models/m1_fp16.onnx.0"], "fp32": ["models/m1_fp32.onnx.0"]}], "alt": null, "version": "1201-0407"}
+{"threshold": 0.6846, "pipeline": {"shareCoarse": true}, "models": [{"fp16": ["models/m0_fp16.onnx.0"], "fp32": ["models/m0_fp32.onnx.0"]}, {"fp16": ["models/m1_fp16.onnx.0"], "fp32": ["models/m1_fp32.onnx.0"]}], "alt": null, "version": "1201-1059"}

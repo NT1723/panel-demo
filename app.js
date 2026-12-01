@@ -21,6 +21,8 @@ let overlayBlob = null;       // その重ね描き(共有を、押した直後�
 let zipFile = null;           // 作った zip と、入れた記録
 let zipAllAfter = null;       // 「すべて」を分けて書き出すときの、次の zip の始まり(この id より新しい記録から)
 const startedAt = Date.now();
+const RELOAD_WAIT = 12000;     // 読み直しを待つ時間の上限(ミリ秒)
+let locked = false;           // 読み直しを待っている間
 
 // ---------- 動作の記録 ----------
 const logLines = [];
@@ -35,10 +37,30 @@ addEventListener('pagehide', () => note('pagehide'));
 addEventListener('error', (e) => note('error: ' + (e.message || e)));
 addEventListener('unhandledrejection', (e) => note('unhandledrejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)));
 const setMsg = (s) => { $('msg').textContent = s; };
-const setBusy = (b) => {
-  busy = b;
-  $('file').disabled = b; $('btn').classList.toggle('off', b); $('recount').disabled = b; $('del').disabled = b || !current || current.saved === false;
-};
+// 操作できる所を、いまの状態に合わせる。数えている間と、読み直しを待つ間は閉じる
+function refreshControls() {
+  const off = busy || locked;
+  $('file').disabled = off; $('btn').classList.toggle('off', off); $('recount').disabled = off;
+  $('del').disabled = off || !current || current.saved === false;
+  $('true').disabled = off; $('note').disabled = off; $('saveimg').disabled = off;
+}
+const setBusy = (b) => { busy = b; refreshControls(); };
+
+// GPU で数えたあと、端末がページを読み直すことがある(数え終えてから 8 秒ほど)。その前に次の写真を選ぶとページごと落ち、
+// 入力していると途切れるので、読み直しが済むまで操作を閉じて待つ。読み直しが来ない端末では、RELOAD_WAIT で開く。
+// 「情報」のタブで切れる
+const waitOn = () => ls.get('wait') !== '0';
+function startReloadWait() {
+  const base = $('msg').textContent, until = Date.now() + RELOAD_WAIT;
+  locked = true; refreshControls();
+  const tick = () => {
+    const left = Math.ceil((until - Date.now()) / 1000);
+    if (left <= 0) { locked = false; refreshControls(); setMsg(base); return; }
+    setMsg(`${base}\nまもなく画面が読み直されることがあります。次の写真と入力は、そのあとで(あと約 ${left} 秒)`);
+    setTimeout(tick, 500);
+  };
+  tick();
+}
 
 // ---------- タブ ----------
 function showTab(name) {
@@ -220,11 +242,12 @@ const save = async (rec) => { if (rec.saved) await store.putRecord(rec); };
 // rec の写真(blob)を数え、結果を rec と端末に書く。途中で止められたときは、開き直すと続きから数える
 async function analyze(rec, blob, forceCpu = false) {
   const t0 = Date.now();
-  let src = null;
+  let src = null, usedGpu = false;
   setBusy(true);
   $('bar').value = 0;
   try {
     if (!sessions.length || (forceCpu && !mode.startsWith('wasm'))) await makeSessions(forceCpu);
+    usedGpu = mode.startsWith('webgpu');
     setMsg('写真を読み込み中…');
     src = await makeSource(blob);
     rec.photo.width = src.W; rec.photo.height = src.H;
@@ -296,6 +319,7 @@ async function analyze(rec, blob, forceCpu = false) {
     if (src) src.close();
     if (forceCpu) { await releaseSessions(); mode = ''; }  // 次の写真では、また GPU から試す
     setBusy(false);
+    if (usedGpu && waitOn()) startReloadWait();
   }
 }
 
@@ -387,7 +411,7 @@ async function showRecord(rec) {
     const buf = await store.getBlob(rec.id, 'overlay');
     if (buf && current === rec) setOverlay(new Blob([buf], { type: 'image/jpeg' }));
   }
-  $('saveimg').disabled = false; $('del').disabled = rec.saved === false;
+  refreshControls();
 }
 
 let saveTimer = null;
@@ -471,6 +495,7 @@ async function renderHistory() {
 }
 
 async function buildZip(all) {
+  if (locked) return;
   let recs = (await store.listRecords()).filter((r) => (all || !r.exportedAt) && r.status !== 'running').reverse();  // 古い順
   if (all && zipAllAfter) recs = recs.filter((r) => r.id > zipAllAfter);  // 「すべて」の続き
   const pick = [];
@@ -497,7 +522,7 @@ $('export-new').onclick = () => buildZip(false);
 $('export-all').onclick = () => buildZip(true);
 
 async function zipOut(share) {
-  if (!zipFile) return;
+  if (!zipFile || locked) return;
   const how = await deliver(zipFile.blob, zipFile.name, share);
   if (how === 'cancel') return;
   // 共有は、渡せたことが分かる。ファイルへの保存は分からないので、使う人に確かめてから印を付ける
@@ -532,7 +557,9 @@ async function renderInfo() {
     `オフライン ${navigator.serviceWorker && navigator.serviceWorker.controller ? '可' : '不可(通信のある所でもう一度開く)'}` +
     (est && est.usage ? `\n端末の使用量 ${mb(est.usage)}` : '');
   $('toggle-ep').textContent = ls.get('ep') === 'wasm' ? 'GPU を使う(速い)' : 'CPU で数える(遅いが安定)';
+  $('toggle-wait').textContent = waitOn() ? '数えたあとの読み直し待ち: オン(押すとオフ)' : '数えたあとの読み直し待ち: オフ(押すとオン)';
 }
+$('toggle-wait').onclick = async () => { if (waitOn()) ls.set('wait', '0'); else ls.del('wait'); await renderInfo(); };
 $('toggle-ep').onclick = async () => {
   if (busy) return;
   if (ls.get('ep') === 'wasm') ls.del('ep'); else ls.set('ep', 'wasm');
