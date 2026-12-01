@@ -64,8 +64,9 @@ export async function feedbackZipParts(records, getBlob, root) {
   return zipParts(entries);
 }
 
-// 記録 1 件が zip の中で占める大きさの目安(バイト)
-export const sizeOf = (rec) => (rec.photo.bytes || 0) + (rec.map ? rec.map.h * rec.map.w * 3 : 0) + 300000;
+// 記録 1 件が zip の中で占める大きさの目安(バイト)。写真はそのまま、マップは圧縮後(1 画素あたり 1.5 バイトほど)、
+// 重ね描きと meta で 0.3MB ほど
+export const sizeOf = (rec) => (rec.photo.bytes || 0) + (rec.map ? rec.map.h * rec.map.w * 1.5 : 0) + 300000;
 
 // 重みマップを 16 ビットに丸める。返す scale を掛けると元の値に戻る
 export function quantizeDensity(density) {

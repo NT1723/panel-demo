@@ -12,14 +12,14 @@ const ls = {
 };
 const MAX_CRASHES = 4;        // 同じ写真でこれだけ止められたら、数えきれなかった写真として残す
 const GPU_CRASHES = 2;        // GPU でこれだけ止められたら、その写真の続きは CPU で数える
-const ZIP_LIMIT = 80e6;       // 1 つの zip に入れる大きさの上限の目安(端末のメモリに収めるため)
+const ZIP_LIMIT = +(new URLSearchParams(location.search).get('ziplimit') || 300e6);      // 1 つの zip に入れる大きさの上限の目安(端末のメモリに収めるため)。超える分は、次の zip に分ける
 
 let P = { ...CFG };           // 推論の通し方(config.json の pipeline で上書きする)
 let cfgJson = null, threshold = 0.5, sessions = [], mode = '', busy = false, reloadWanted = false;
 let current = null;           // 結果の欄に出している記録
 let overlayBlob = null;       // その重ね描き(共有を、押した直後に呼べるように先に読んでおく)
 let zipFile = null;           // 作った zip と、入れた記録
-let zipAllAfter = null;       // 「すべて」を分けて書き出すときの、次の zip の始まり(この id より新しい記録から)
+let zipQueue = [], zipTotal = 0;  // 分けて書き出すときの、まだ作っていない zip(記録の id の並び)と、zip の総数
 const startedAt = Date.now();
 const RELOAD_WAIT = 12000;     // 読み直しを待つ時間の上限(ミリ秒)
 let locked = false;           // 読み直しを待っている間
@@ -520,29 +520,41 @@ async function renderHistory() {
   }
 }
 
+// 記録を zip にまとめる。大きさの上限を超えるときは、いくつかの zip に分け、1 つ取り出すごとに次を自動で作る
+// (zip は端末のメモリの上で組み立てるので、1 つずつにする)
 async function buildZip(all) {
   if (locked) return;
-  let recs = (await store.listRecords()).filter((r) => (all || !r.exportedAt) && r.status !== 'running').reverse();  // 古い順
-  if (all && zipAllAfter) recs = recs.filter((r) => r.id > zipAllAfter);  // 「すべて」の続き
-  const pick = [];
-  let size = 0;
-  for (const r of recs) { if (pick.length && size + sizeOf(r) > ZIP_LIMIT) break; pick.push(r); size += sizeOf(r); }
-  if (!pick.length) return;
-  $('exportbox').hidden = false; $('zip-share').disabled = true; $('zip-dl').disabled = true;
-  $('exportmsg').textContent = `zip を作っています…(${pick.length} 件)`;
+  const recs = (await store.listRecords()).filter((r) => (all || !r.exportedAt) && r.status !== 'running').reverse();  // 古い順
+  if (!recs.length) return;
+  zipQueue = [];
+  let cur = [], size = 0;
+  for (const r of recs) {
+    if (cur.length && size + sizeOf(r) > ZIP_LIMIT) { zipQueue.push(cur); cur = []; size = 0; }
+    cur.push(r.id); size += sizeOf(r);
+  }
+  zipQueue.push(cur);
+  zipTotal = zipQueue.length; zipFile = null;
+  await buildNextZip();
+}
+async function buildNextZip() {
+  const ids = zipQueue.shift();
+  if (!ids) return;
+  const no = zipTotal - zipQueue.length, label = zipTotal > 1 ? `zip ${no}/${zipTotal}: ` : '';
+  $('exportbox').hidden = false; $('zip-share').disabled = true; $('zip-dl').disabled = true; $('zip-done').hidden = true;
+  $('exportmsg').textContent = `${label}zip を作っています…(${ids.length} 件)`;
   try {
+    const pick = [];
+    for (const id of ids) { const r = await store.getRecord(id); if (r) pick.push(r); }
     const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
-    const root = `panel-feedback-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    const root = `panel-feedback-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}` + (zipTotal > 1 ? `-${no}of${zipTotal}` : '');
     const parts = await feedbackZipParts(pick, store.getBlob, root);
     const blob = new Blob(parts, { type: 'application/zip' });
     zipFile = { blob, name: root + '.zip', ids: pick.map((r) => r.id) };
-    zipAllAfter = all && pick.length < recs.length ? pick[pick.length - 1].id : null;
-    $('zip-done').hidden = true;
-    $('exportmsg').textContent = `${pick.length} 件を zip にまとめました(${mb(blob.size)})。下のどちらかで取り出してください。` +
-      (pick.length < recs.length ? `\n大きさの上限のため、残り ${recs.length - pick.length} 件は入っていません。取り出したあと、もう一度同じボタンでまとめてください。` : '');
+    $('exportmsg').textContent = `${label}${pick.length} 件を zip にまとめました(${mb(blob.size)})。下のどちらかで取り出してください。` +
+      (zipQueue.length ? `\n記録が多いので、zip を ${zipTotal} 個に分けています。取り出すと、次の zip を自動で作ります。` : '');
     $('zip-share').disabled = !(navigator.canShare && navigator.canShare({ files: [new File([blob], zipFile.name, { type: blob.type })] }));
     $('zip-dl').disabled = false;
-  } catch (e) { $('exportmsg').textContent = 'zip を作れません: ' + (e && e.message ? e.message : e); log('zip: ' + (e && e.stack ? e.stack : e)); }
+  } catch (e) { zipQueue = []; $('exportmsg').textContent = 'zip を作れません: ' + (e && e.message ? e.message : e); log('zip: ' + (e && e.stack ? e.stack : e)); }
 }
 $('export-new').onclick = () => buildZip(false);
 $('export-all').onclick = () => buildZip(true);
@@ -556,12 +568,13 @@ async function zipOut(share) {
 }
 async function markExported() {
   if (!zipFile) return;
-  const at = new Date().toISOString();
+  const at = new Date().toISOString(), n = zipFile.ids.length;
   for (const id of zipFile.ids) { const r = await store.getRecord(id); if (r) { r.exportedAt = at; await store.putRecord(r); if (current && current.id === id) current.exportedAt = at; } }
-  $('exportmsg').textContent = `${zipFile.ids.length} 件を書き出し済みにしました。`;
   $('zip-done').hidden = true; $('zip-share').disabled = true; $('zip-dl').disabled = true;
   zipFile = null;
   await renderHistory();
+  if (zipQueue.length) await buildNextZip();  // 続きの zip
+  else $('exportmsg').textContent = `${n} 件を書き出し済みにしました。` + (zipTotal > 1 ? `zip ${zipTotal} 個を、すべて取り出しました。` : '');
 }
 $('zip-done').onclick = markExported;
 $('zip-share').onclick = () => zipOut(true);
@@ -572,7 +585,7 @@ $('purge').onclick = async () => {
   if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'もう一度押すと、書き出し済みの記録を消します'; setTimeout(() => { b.dataset.sure = ''; b.textContent = '書き出し済みの記録を端末から消す'; }, 4000); return; }
   b.dataset.sure = ''; b.textContent = '書き出し済みの記録を端末から消す';
   for (const r of await store.listRecords()) if (r.exportedAt) { await store.deleteRecord(r.id); if (current && current.id === r.id) { current = null; $('result').hidden = true; } }
-  zipFile = null; zipAllAfter = null; $('exportbox').hidden = true; ls.del('shown');
+  zipFile = null; zipQueue = []; $('exportbox').hidden = true; ls.del('shown');
   await renderHistory();
 };
 
