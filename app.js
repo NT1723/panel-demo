@@ -211,9 +211,16 @@ async function renderOverlay(image, density, dscale, mask, h, w, pitch) {
   c.width = ow; c.height = oh;
   const ctx = c.getContext('2d', { willReadFrequently: true }), id = ctx.createImageData(ow, oh), d = id.data;
   const inMask = (y, x) => y >= 0 && y < h && x >= 0 && x < w && mask[y * w + x];
+  const toJpeg = () => new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+  // 先に、色を重ねる前の写真(同じ範囲・同じ大きさ)を作る。見比べるため
+  for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+    const p = y * k * w + x * k, q4 = (y * ow + x) * 4;
+    d[q4] = image[p * 4]; d[q4 + 1] = image[p * 4 + 1]; d[q4 + 2] = image[p * 4 + 2]; d[q4 + 3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  const plain = await toJpeg();
   for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
     const sy = y * k, sx = x * k, p = sy * w + sx, q4 = (y * ow + x) * 4;
-    d[q4] = image[p * 4]; d[q4 + 1] = image[p * 4 + 1]; d[q4 + 2] = image[p * 4 + 2]; d[q4 + 3] = 255;
     if (!mask[p]) continue;
     const e = 2 * k;
     if (!inMask(sy - e, sx) || !inMask(sy + e, sx) || !inMask(sy, sx - e) || !inMask(sy, sx + e)) { d[q4] = 255; d[q4 + 1] = 255; d[q4 + 2] = 255; continue; }
@@ -221,14 +228,14 @@ async function renderOverlay(image, density, dscale, mask, h, w, pitch) {
     for (let m = 0; m < 3; m++) d[q4 + m] = d[q4 + m] * 0.4 + col[m] * 0.6;
   }
   ctx.putImageData(id, 0, 0);
-  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+  const blob = await toJpeg();
   // 履歴に出す小さい絵
   const tw = 108, th = Math.max(1, Math.round(oh * tw / ow)), tc = document.createElement('canvas');
   tc.width = tw; tc.height = th;
   tc.getContext('2d').drawImage(c, 0, 0, tw, th);
   const thumb = tc.toDataURL('image/jpeg', 0.6);
   c.width = c.height = tc.width = tc.height = 0;
-  return { blob, thumb };
+  return { blob, plain, thumb };
 }
 
 // ---------- 数える ----------
@@ -306,8 +313,9 @@ async function analyze(rec, blob, forceCpu = false) {
         const ov = await renderOverlay(image, dq.data, dq.scale, r.map.mask, r.map.h, r.map.w, r.pitch);
         rec.thumb = ov.thumb;
         if (rec.saved && ov.blob) await store.putBlob(rec.id, 'overlay', await ov.blob.arrayBuffer());
+        if (rec.saved && ov.plain) await store.putBlob(rec.id, 'plain', await ov.plain.arrayBuffer());
         await save(rec);
-        if (current && current.id === rec.id && ov.blob) setOverlay(ov.blob);
+        if (current && current.id === rec.id && ov.blob) setOverlay(ov.blob, ov.plain);
       } catch (e) { log('重ね描きを作れません: ' + (e && e.message ? e.message : e)); }
     }
     note('結果を出した');
@@ -402,11 +410,31 @@ async function resumeIfNeeded() {
 }
 
 // ---------- 結果の欄 ----------
-function setOverlay(blob) {
+// 重ね描き(blob)と、色を重ねる前の写真(plain)を出す。両方あれば、境目を左右に動かして見比べられる
+// (境目の左が写真、右が重ね描き)。plain が無い古い記録は、重ね描きだけを出す
+function setOverlay(blob, plain = null) {
   overlayBlob = blob;
-  const img = $('overlay');
-  if (img.src) URL.revokeObjectURL(img.src);
-  if (blob) { img.src = URL.createObjectURL(blob); img.hidden = false; } else { img.removeAttribute('src'); img.hidden = true; }
+  for (const [el, b] of [[$('overlay'), blob], [$('plain'), plain]]) {
+    if (el.src) URL.revokeObjectURL(el.src);
+    if (b) el.src = URL.createObjectURL(b); else el.removeAttribute('src');
+  }
+  $('viewer').hidden = !blob; $('viewhint').hidden = !(blob && plain);
+  $('viewer').classList.toggle('single', !plain);
+  setSplit(0.5);
+}
+function setSplit(f) {
+  f = Math.max(0, Math.min(1, f));
+  $('overlay').style.clipPath = `inset(0 0 0 ${(f * 100).toFixed(1)}%)`;
+  $('overlay').style.webkitClipPath = $('overlay').style.clipPath;
+  $('split').style.left = `${(f * 100).toFixed(1)}%`;
+}
+{
+  const v = $('viewer');
+  let drag = false;
+  const move = (e) => { const r = v.getBoundingClientRect(); if (r.width > 0) setSplit((e.clientX - r.left) / r.width); };
+  v.addEventListener('pointerdown', (e) => { if (v.classList.contains('single')) return; drag = true; try { v.setPointerCapture(e.pointerId); } catch (err) { /* 無くてもよい */ } move(e); });
+  v.addEventListener('pointermove', (e) => { if (drag) move(e); });
+  for (const ev of ['pointerup', 'pointercancel']) v.addEventListener(ev, () => { drag = false; });
 }
 const fmtTime = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 function headline(rec) {
@@ -432,8 +460,8 @@ async function showRecord(rec) {
   $('true').value = rec.trueCount ?? ''; $('note').value = rec.note || ''; $('saved').textContent = '';
   setOverlay(null);
   if (rec.saved !== false) {
-    const buf = await store.getBlob(rec.id, 'overlay');
-    if (buf && current === rec) setOverlay(new Blob([buf], { type: 'image/jpeg' }));
+    const buf = await store.getBlob(rec.id, 'overlay'), pbuf = await store.getBlob(rec.id, 'plain');
+    if (buf && current === rec) setOverlay(new Blob([buf], { type: 'image/jpeg' }), pbuf ? new Blob([pbuf], { type: 'image/jpeg' }) : null);
   }
   refreshControls();
 }

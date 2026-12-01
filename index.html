@@ -30,7 +30,14 @@ progress{width:100%;height:8px}
 #conf{font-size:20px;text-align:center;margin:4px 0}
 #detail{font-size:13px;color:var(--sub);text-align:center;margin-bottom:8px}
 .ok{color:var(--ok)}.ng{color:var(--ng)}.bad{color:var(--bad)}
-#overlay{display:block;max-width:100%;margin:8px auto;border-radius:8px}
+#viewer{position:relative;margin:8px auto;border-radius:8px;overflow:hidden;line-height:0;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#viewer img{display:block;width:100%;pointer-events:none;-webkit-user-drag:none}
+#overlay{position:absolute;left:0;top:0;height:100%}
+#split{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 4px #000;pointer-events:none}
+#split::after{content:"◀ ▶";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#fff;color:#111;font-size:11px;line-height:1;padding:8px 6px;border-radius:14px;white-space:nowrap;box-shadow:0 0 4px #000}
+#viewer.single #plain,#viewer.single #split{display:none}
+#viewer.single #overlay{position:static;height:auto;clip-path:none!important;-webkit-clip-path:none!important}
+#viewhint{text-align:center;font-size:12px}
 .field{margin:10px 0}.field label{display:block;font-size:13px;color:var(--sub);margin-bottom:4px}
 #saved{font-size:12px;color:var(--ok);height:16px;text-align:right}
 .item{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
@@ -57,7 +64,8 @@ ul{padding-left:20px;margin:6px 0}li{margin:4px 0;font-size:14px}
     <div id="count"></div>
     <div id="conf"></div>
     <div id="detail"></div>
-    <img id="overlay" alt="検出の重ね描き" hidden>
+    <div id="viewer" hidden><img id="plain" alt="写真"><img id="overlay" alt="検出の重ね描き"><div id="split"></div></div>
+    <div id="viewhint" class="note" hidden>境目を左右になぞると、写真(左)と検出の重ね描き(右)を見比べられます</div>
     <button id="same" class="primary">同じ束をもう一度撮る(撮り直し・別の面)</button>
     <div class="field"><label for="true">実際の枚数(数えたら入れてください)</label><input id="true" type="number" inputmode="numeric" min="0" step="1" placeholder="例: 85"><div id="inherit" class="note" hidden>同じ束の前の記録から引き継いだ値です。違うときは直してください。</div></div>
     <div class="field"><label for="note">メモ(撮り方、気づいたこと)</label><input id="note" type="text" placeholder="例: 見下ろし、角が写っている"></div>
@@ -103,7 +111,7 @@ ul{padding-left:20px;margin:6px 0}li{margin:4px 0;font-size:14px}
     <ul>
       <li><b>約 ○○ 枚</b>: 推定の枚数。正確な枚数は、人が数えて確かめる。</li>
       <li><b>自信あり / 自信なし</b>: 自信なしのときは、撮り直すか、束の別の面を撮る。ぼけた写真、凹凸のある面、斜めからの近接は、自信なしになりやすい。</li>
-      <li><b>重ね描き</b>: 白い線が束の範囲。色は、パネルと判定した強さ(青 = 無し → 緑 → 黄 → 赤 = 強い)。</li>
+      <li><b>重ね描き</b>: 境目を左右になぞると、写真(左)と重ね描き(右)を見比べられる。白い線が束の範囲。色は、パネルと判定した強さ(青 = 無し → 緑 → 黄 → 赤 = 強い)。</li>
     </ul>
     記録と書き出し
     <ul>
