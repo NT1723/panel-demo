@@ -23,6 +23,8 @@ let zipAllAfter = null;       // 「すべて」を分けて書き出すとき�
 const startedAt = Date.now();
 const RELOAD_WAIT = 12000;     // 読み直しを待つ時間の上限(ミリ秒)
 let locked = false;           // 読み直しを待っている間
+let nextBundle = null;        // 次に撮る写真を入れる束の番号(「同じ束をもう一度撮る」で決まる。null なら新しい束)
+let viaSame = false;
 
 // ---------- 動作の記録 ----------
 const logLines = [];
@@ -42,7 +44,7 @@ function refreshControls() {
   const off = busy || locked;
   $('file').disabled = off; $('btn').classList.toggle('off', off); $('recount').disabled = off;
   $('del').disabled = off || !current || current.saved === false;
-  $('true').disabled = off; $('note').disabled = off; $('saveimg').disabled = off;
+  $('true').disabled = off; $('note').disabled = off; $('saveimg').disabled = off; $('same').disabled = off || !current;
 }
 const setBusy = (b) => { busy = b; refreshControls(); };
 
@@ -230,11 +232,13 @@ async function renderOverlay(image, density, dscale, mask, h, w, pitch) {
 }
 
 // ---------- 数える ----------
-function newRecord(file, bytes) {
+// bundle は { id, trueCount }(同じ束として撮るとき)か null(新しい束)
+function newRecord(file, bytes, bundle) {
+  const id = store.newId(), inherit = bundle && bundle.trueCount !== null && bundle.trueCount !== undefined;
   return {
-    id: store.newId(), createdAt: new Date().toISOString(), status: 'running',
+    id, bundleId: bundle ? bundle.id : id, trueInherited: !!inherit, createdAt: new Date().toISOString(), status: 'running',
     photo: { name: file.name || '', type: file.type || '', bytes, width: null, height: null },
-    app: null, pred: null, map: null, trueCount: null, note: '', exportedAt: null, crashes: 0, thumb: null, error: null, saved: true,
+    app: null, pred: null, map: null, trueCount: inherit ? bundle.trueCount : null, note: '', exportedAt: null, crashes: 0, thumb: null, error: null, saved: true,
   };
 }
 const save = async (rec) => { if (rec.saved) await store.putRecord(rec); };
@@ -332,7 +336,15 @@ $('file').onchange = async () => {
   let rec, blob;
   try {
     const buf = await file.arrayBuffer();
-    rec = newRecord(file, buf.byteLength);
+    // 同じ束として撮るときは、その束の直前の記録の真の枚数を引き継ぐ
+    let bundle = null;
+    if (nextBundle) {
+      let prev = null;
+      try { prev = (await store.listRecords()).find((r) => (r.bundleId || r.id) === nextBundle && r.trueCount !== null && r.trueCount !== undefined); } catch (e) { /* 無くてもよい */ }
+      bundle = { id: nextBundle, trueCount: prev ? prev.trueCount : null };
+    }
+    nextBundle = null;
+    rec = newRecord(file, buf.byteLength, bundle);
     blob = new Blob([buf], { type: file.type || 'image/jpeg' });  // 選んだファイルは、あとで読めなくなることがあるので、読んだ中身から作る
     try { await store.putBlob(rec.id, 'photo', buf); await store.putRecord(rec); ls.set('active', rec.id); }
     catch (e) {
@@ -343,6 +355,17 @@ $('file').onchange = async () => {
   $('file').value = '';
   await analyze(rec, blob);
 };
+
+// 「同じ束をもう一度撮る」: 次の写真を、いま出ている結果と同じ束に入れる。上の大きいボタンは、いつも新しい束
+$('same').onclick = () => {
+  if (!current || busy || locked) return;
+  nextBundle = current.bundleId || current.id;
+  viaSame = true;
+  $('file').click();
+  viaSame = false;
+};
+$('btn').addEventListener('click', () => { if (!viaSame) nextBundle = null; });
+$('file').addEventListener('cancel', () => { nextBundle = null; });
 
 $('recount').onclick = async () => {
   const rec = current;
@@ -394,7 +417,8 @@ function headline(rec) {
 async function showRecord(rec) {
   current = rec;
   $('result').hidden = false;
-  $('when').textContent = fmtTime(rec.createdAt) + (rec.saved === false ? '(端末に保存できなかった記録)' : '');
+  $('when').textContent = fmtTime(rec.createdAt) + (rec.bundleId && rec.bundleId !== rec.id ? ' ・ 同じ束の続き' : '') + (rec.saved === false ? '(端末に保存できなかった記録)' : '');
+  $('inherit').hidden = !rec.trueInherited;
   $('count').textContent = headline(rec);
   const conf = $('conf'), detail = $('detail');
   conf.textContent = ''; conf.className = ''; detail.textContent = '';
@@ -419,7 +443,9 @@ function feedbackChanged() {
   const rec = current;
   if (!rec) return;
   const v = $('true').value.trim();
-  rec.trueCount = v === '' || !isFinite(+v) || +v < 0 ? null : Math.round(+v);
+  const tc = v === '' || !isFinite(+v) || +v < 0 ? null : Math.round(+v);
+  if (tc !== rec.trueCount) { rec.trueInherited = false; $('inherit').hidden = true; }  // 使う人が直した値
+  rec.trueCount = tc;
   rec.note = $('note').value.trim();
   rec.exportedAt = null;  // 直したら、もう一度書き出す対象にする
   clearTimeout(saveTimer);
@@ -487,7 +513,7 @@ async function renderHistory() {
     const t = document.createElement('div'); t.className = 't'; t.textContent = headline(rec);
     if (rec.status === 'done') { const b = document.createElement('span'); b.className = 'badge ' + (rec.pred.confident ? 'ok' : 'ng'); b.textContent = rec.pred.confident ? '自信あり' : '自信なし'; t.appendChild(b); }
     const s = document.createElement('div'); s.className = 's';
-    s.textContent = `${fmtTime(rec.createdAt)} ・ 実際 ${rec.trueCount ?? '未入力'}${rec.note ? ' ・ ' + rec.note : ''}${rec.exportedAt ? ' ・ 書き出し済み' : ''}`;
+    s.textContent = `${fmtTime(rec.createdAt)} ・ 実際 ${rec.trueCount ?? '未入力'}${rec.bundleId && rec.bundleId !== rec.id ? ' ・ 同じ束の続き' : ''}${rec.note ? ' ・ ' + rec.note : ''}${rec.exportedAt ? ' ・ 書き出し済み' : ''}`;
     main.append(t, s); row.append(pic, main);
     row.onclick = async () => { if (busy) return; showTab('count'); await showRecord(rec); };
     list.appendChild(row);

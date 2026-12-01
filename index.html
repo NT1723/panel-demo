@@ -58,7 +58,8 @@ ul{padding-left:20px;margin:6px 0}li{margin:4px 0;font-size:14px}
     <div id="conf"></div>
     <div id="detail"></div>
     <img id="overlay" alt="検出の重ね描き" hidden>
-    <div class="field"><label for="true">実際の枚数(数えたら入れてください)</label><input id="true" type="number" inputmode="numeric" min="0" step="1" placeholder="例: 85"></div>
+    <button id="same" class="primary">同じ束をもう一度撮る(撮り直し・別の面)</button>
+    <div class="field"><label for="true">実際の枚数(数えたら入れてください)</label><input id="true" type="number" inputmode="numeric" min="0" step="1" placeholder="例: 85"><div id="inherit" class="note" hidden>同じ束の前の記録から引き継いだ値です。違うときは直してください。</div></div>
     <div class="field"><label for="note">メモ(撮り方、気づいたこと)</label><input id="note" type="text" placeholder="例: 見下ろし、角が写っている"></div>
     <div id="saved"></div>
     <div class="row"><button id="saveimg">画像を保存 / 共有</button><button id="recount">数え直す</button></div>
@@ -69,7 +70,8 @@ ul{padding-left:20px;margin:6px 0}li{margin:4px 0;font-size:14px}
     <ul>
       <li>束の側面を、正面から、積み上がる方向が縦になるように撮る。</li>
       <li>見下ろしや見上げ(束の上面や下面が写る構図)は、枚数を外しやすい。</li>
-      <li>「自信なし」のときは、撮り直すか、束の別の面を撮る。</li>
+      <li>「自信なし」のときは、「同じ束をもう一度撮る」で、撮り直すか、束の別の面を撮る。</li>
+      <li>上の大きいボタンは、新しい束を撮るときに使う。</li>
     </ul>
   </div>
 </section>

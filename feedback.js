@@ -13,9 +13,11 @@ export function metaOf(rec) {
   return {
     format: 1,
     id: rec.id,
+    bundle_id: rec.bundleId || rec.id,  // 束の番号(その束の最初の記録の id)。同じ束として撮った写真は同じ番号
     created_at: rec.createdAt,
     status: rec.status,  // done(数えた)/ notfound(束が見つからない)/ failed(数えきれなかった)/ running(途中)
     true_count: rec.trueCount ?? null,  // 人が入れた真の枚数(未入力は null)
+    true_count_inherited: !!rec.trueInherited,  // 同じ束の前の記録から引き継いだまま(使う人が直していない)
     note: rec.note || '',
     photo: { file: photoFileName(rec), name: rec.photo.name || '', type: rec.photo.type || '', bytes: rec.photo.bytes, width: rec.photo.width ?? null, height: rec.photo.height ?? null },
     prediction: p ? {
@@ -31,11 +33,11 @@ export function metaOf(rec) {
   };
 }
 
-const COLS = ['id', 'created_at', 'status', 'photo', 'width', 'height', 'pred_count', 'pred_conf', 'confident', 'threshold',
+const COLS = ['id', 'bundle_id', 'created_at', 'status', 'photo', 'width', 'height', 'pred_count', 'pred_conf', 'confident', 'threshold',
   'true_count', 'note', 'per_model', 'seconds', 'tiles', 'mode', 'app_version'];
 function rowOf(rec) {
   const p = rec.pred || {};
-  return [rec.id, rec.createdAt, rec.status, `${rec.id}/${photoFileName(rec)}`, rec.photo.width, rec.photo.height,
+  return [rec.id, rec.bundleId || rec.id, rec.createdAt, rec.status, `${rec.id}/${photoFileName(rec)}`, rec.photo.width, rec.photo.height,
     p.count !== undefined ? p.count.toFixed(2) : '', p.conf !== undefined ? p.conf.toFixed(4) : '',
     p.confident === undefined ? '' : p.confident ? 1 : 0, p.threshold ?? '', rec.trueCount ?? '', rec.note || '',
     (p.perModel || []).map((v) => v.toFixed(2)).join(';'), p.seconds ?? '', p.tiles ?? '', (rec.app || {}).mode || '', (rec.app || {}).version || ''];
