@@ -7,6 +7,9 @@ export function photoFileName(rec) {
   return 'photo.' + (EXT[rec.photo.type] || (fromName ? fromName[1].toLowerCase() : 'jpg'));
 }
 
+// 写真の特徴のラベルの名前: 凹凸(板の出入り)、反射・てかり、影、写り込み・隠れ
+export const TAGS = ['uneven', 'glare', 'shadow', 'clutter'];
+
 // 1 件ぶんの meta.json の中身
 export function metaOf(rec) {
   const p = rec.pred, m = rec.map;
@@ -19,6 +22,8 @@ export function metaOf(rec) {
     true_count: rec.trueCount ?? null,  // 人が入れた真の枚数(未入力は null)
     true_count_inherited: !!rec.trueInherited,  // 同じ束の前の記録から引き継いだまま(使う人が直していない)
     note: rec.note || '',
+    // 写真の特徴のラベル。true(あり)/ false(なし)/ null(付けていない)
+    tags: Object.fromEntries(TAGS.map((k) => [k, rec.tags && typeof rec.tags[k] === 'boolean' ? rec.tags[k] : null])),
     photo: { file: photoFileName(rec), name: rec.photo.name || '', type: rec.photo.type || '', bytes: rec.photo.bytes, width: rec.photo.width ?? null, height: rec.photo.height ?? null },
     prediction: p ? {
       count: p.count, conf: p.conf, confident: p.confident, threshold: p.threshold, per_model: p.perModel,
@@ -33,14 +38,15 @@ export function metaOf(rec) {
   };
 }
 
+const tagCell = (rec, k) => (rec.tags && typeof rec.tags[k] === 'boolean' ? (rec.tags[k] ? 1 : 0) : '');
 const COLS = ['id', 'bundle_id', 'created_at', 'status', 'photo', 'width', 'height', 'pred_count', 'pred_conf', 'confident', 'threshold',
-  'true_count', 'note', 'per_model', 'seconds', 'tiles', 'mode', 'app_version'];
+  'true_count', 'note', 'per_model', 'seconds', 'tiles', 'mode', 'app_version', ...TAGS.map((k) => 'tag_' + k)];
 function rowOf(rec) {
   const p = rec.pred || {};
   return [rec.id, rec.bundleId || rec.id, rec.createdAt, rec.status, `${rec.id}/${photoFileName(rec)}`, rec.photo.width, rec.photo.height,
     p.count !== undefined ? p.count.toFixed(2) : '', p.conf !== undefined ? p.conf.toFixed(4) : '',
     p.confident === undefined ? '' : p.confident ? 1 : 0, p.threshold ?? '', rec.trueCount ?? '', rec.note || '',
-    (p.perModel || []).map((v) => v.toFixed(2)).join(';'), p.seconds ?? '', p.tiles ?? '', (rec.app || {}).mode || '', (rec.app || {}).version || ''];
+    (p.perModel || []).map((v) => v.toFixed(2)).join(';'), p.seconds ?? '', p.tiles ?? '', (rec.app || {}).mode || '', (rec.app || {}).version || '', ...TAGS.map((k) => tagCell(rec, k))];
 }
 
 // records を zip の部品にする。getBlob(id, kind) は ArrayBuffer か undefined を返す。root は zip の中の最上位のフォルダ名

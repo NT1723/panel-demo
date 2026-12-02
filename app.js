@@ -44,6 +44,7 @@ function refreshControls() {
   const off = busy || locked;
   $('file').disabled = off; $('btn').classList.toggle('off', off); $('recount').disabled = off;
   $('del').disabled = off || !current || current.saved === false;
+  for (const b of $('tags').querySelectorAll('button')) b.disabled = off || !current;
   $('true').disabled = off; $('note').disabled = off; $('saveimg').disabled = off; $('same').disabled = off || !current;
 }
 const setBusy = (b) => { busy = b; refreshControls(); };
@@ -458,6 +459,7 @@ async function showRecord(rec) {
   } else if (rec.status === 'notfound') detail.textContent = '束の側面が写るように撮り直してください';
   else if (rec.error) detail.textContent = rec.error;
   $('true').value = rec.trueCount ?? ''; $('note').value = rec.note || ''; $('saved').textContent = '';
+  showTags(rec);
   setOverlay(null);
   if (rec.saved !== false) {
     const buf = await store.getBlob(rec.id, 'overlay'), pbuf = await store.getBlob(rec.id, 'plain');
@@ -465,6 +467,25 @@ async function showRecord(rec) {
   }
   refreshControls();
 }
+
+// 写真の特徴のラベル(数値で測れないもの)。値は true(あり)/ false(なし)/ 未選択(キーが無い)
+const TAG_NAMES = { uneven: '凹凸(板の出入り)', glare: '反射・てかり', shadow: '影', clutter: '写り込み・隠れ' };
+function showTags(rec) {
+  for (const b of $('tags').querySelectorAll('button')) {
+    const v = rec && rec.tags ? rec.tags[b.dataset.tag] : undefined;
+    b.className = v === true ? 'yes' : v === false ? 'no' : '';
+    b.textContent = TAG_NAMES[b.dataset.tag] + (v === true ? ': あり' : v === false ? ': なし' : '');
+  }
+}
+for (const b of $('tags').querySelectorAll('button')) b.onclick = () => {
+  const rec = current;
+  if (!rec) return;
+  const tags = { ...(rec.tags || {}) }, k = b.dataset.tag, v = tags[k];
+  if (v === undefined) tags[k] = true; else if (v === true) tags[k] = false; else delete tags[k];
+  rec.tags = tags;
+  showTags(rec);
+  feedbackChanged();
+};
 
 let saveTimer = null;
 function feedbackChanged() {
